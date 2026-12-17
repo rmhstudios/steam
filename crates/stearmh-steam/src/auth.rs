@@ -15,7 +15,7 @@
 use std::time::Duration;
 
 use base64::Engine as _;
-use rsa::{BigUint, Pkcs1v15Encrypt, RsaPublicKey};
+use rsa::{BoxedUint, PublicKey};
 use stearmh_proto as pb;
 
 use crate::enums::{EOSType, EResult};
@@ -135,14 +135,14 @@ pub fn encrypt_password(
 ) -> Result<String, Error> {
     let n = hex::decode(modulus_hex).map_err(|_| Error::Auth("invalid RSA modulus".into()))?;
     let e = hex::decode(exponent_hex).map_err(|_| Error::Auth("invalid RSA exponent".into()))?;
-    let key = RsaPublicKey::new(BigUint::from_bytes_be(&n), BigUint::from_bytes_be(&e))
-        .map_err(|e| Error::Auth(format!("invalid RSA key: {e}")))?;
+    let key = PublicKey::new(
+        BoxedUint::from_be_slice_vartime(&n),
+        BoxedUint::from_be_slice_vartime(&e),
+    )
+    .map_err(|e| Error::Auth(format!("invalid RSA key: {e}")))?;
+    // Steam's Authentication service requires PKCS#1 v1.5 padding.
     let encrypted = key
-        .encrypt(
-            &mut rsa::rand_core::OsRng,
-            Pkcs1v15Encrypt,
-            password.as_bytes(),
-        )
+        .pkcs1v15_encrypt(password.as_bytes())
         .map_err(|e| Error::Auth(format!("RSA encryption failed: {e}")))?;
     Ok(base64::engine::general_purpose::STANDARD.encode(encrypted))
 }
@@ -359,14 +359,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rsa_encrypts_to_modulus_size() {
-        // 512-bit test key (do not use for anything real).
-        let modulus = "c3a4b1a6e1f5e7c9d5b3a1f9e7c5b3a1f9e7c5b3a1f9e7c5b3a1f9e7c5b3a1f9e7c5b3a1f9e7c5b3a1f9e7c5b3a1f9e7c5b3a1f9e7c5b3a1f9e7c5b3a1f9e7c5";
-        let out = encrypt_password("hunter2", modulus, "010001").unwrap();
+    fn rsa_round_trip() {
+        use rsa::Generate;
+        use rsa::traits::PublicKeyParts;
+        let private = rsa::PrivateKey::generate();
+        let public = private.to_public_key();
+        let modulus = hex::encode(public.n().to_be_bytes());
+        let exponent = hex::encode(public.e().to_be_bytes());
+        let out = encrypt_password("hunter2", &modulus, &exponent).unwrap();
         let raw = base64::engine::general_purpose::STANDARD
             .decode(out)
             .unwrap();
-        assert_eq!(raw.len(), modulus.len() / 2);
+        assert_eq!(private.pkcs1v15_decrypt(&raw).unwrap(), b"hunter2");
     }
 
     #[test]

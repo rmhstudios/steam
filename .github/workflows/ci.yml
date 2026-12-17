@@ -83,6 +83,8 @@ jobs:
           git -c http.extraheader="AUTHORIZATION: basic ${auth}" \
             fetch -q --depth=1 origin "$GITHUB_SHA"
           git checkout -q --detach FETCH_HEAD
-      - uses: rustsec/audit-check@v2
+      - uses: taiki-e/install-action@v2
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          tool: cargo-audit
+      # Fails on vulnerabilities; unmaintained-crate notices are reported only.
+      - run: cargo audit
