@@ -12,14 +12,14 @@ pub fn show(app: &mut StearmhApp, ui: &mut egui::Ui) {
     egui::CentralPanel::default()
         .frame(
             egui::Frame::new()
-                .fill(theme::LIBRARY_BG)
+                .fill(theme::p().library_bg)
                 .inner_margin(Margin::same(24)),
         )
         .show(ui, |ui| {
             ui.label(
                 RichText::new("Downloads")
                     .size(24.0)
-                    .color(theme::TEXT_BRIGHT),
+                    .color(theme::p().text_bright),
             );
             ui.add_space(10.0);
             if app.downloads.is_empty() {
@@ -31,7 +31,7 @@ pub fn show(app: &mut StearmhApp, ui: &mut egui::Ui) {
             let mut clear = Vec::new();
             ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 for (&app_id, d) in &app.downloads {
-                    theme::card_frame(theme::PANEL).show(ui, |ui| {
+                    theme::card_frame(theme::p().panel).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.add(
@@ -40,7 +40,9 @@ pub fn show(app: &mut StearmhApp, ui: &mut egui::Ui) {
                             );
                             ui.vertical(|ui| {
                                 ui.label(
-                                    RichText::new(&d.name).size(16.0).color(theme::TEXT_BRIGHT),
+                                    RichText::new(&d.name)
+                                        .size(16.0)
+                                        .color(theme::p().text_bright),
                                 );
                                 let status = match (&d.error, d.finished, d.progress.phase) {
                                     (Some(e), _, _) => e.clone(),
@@ -59,9 +61,9 @@ pub fn show(app: &mut StearmhApp, ui: &mut egui::Ui) {
                                     ),
                                 };
                                 ui.label(RichText::new(status).color(if d.error.is_some() {
-                                    theme::ERROR
+                                    theme::p().error
                                 } else {
-                                    theme::TEXT
+                                    theme::p().text
                                 }));
                                 ui.add(
                                     egui::ProgressBar::new(fraction(&d.progress))

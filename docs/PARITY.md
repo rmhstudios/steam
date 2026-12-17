@@ -80,5 +80,6 @@ is not started.
 | --- | --- | --- |
 | Colours, sizes and weights from Steam's stylesheets | Done | Taken from the live v7 store CSS |
 | Motiva Sans typeface | Partial | Used if a licensed copy is installed; otherwise bundled OFL Lato. Steam's own copy is encrypted and is not unpacked |
+| Skins (beyond the official client) | Done | Steam, RMH Studios and Frutiger Aero, switchable live; web pages retinted to match |
 | Steam iconography | Planned | Text labels for now; Valve's icons are not redistributable |
 | Localization | Planned | English UI; store content follows the settings language |

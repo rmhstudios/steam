@@ -14,7 +14,7 @@ pub fn show(app: &mut StearmhApp, ui: &mut egui::Ui) {
     egui::CentralPanel::default()
         .frame(
             egui::Frame::new()
-                .fill(theme::STORE_BG)
+                .fill(theme::p().store_bg)
                 .inner_margin(Margin::same(0)),
         )
         .show(ui, |ui| {
@@ -50,21 +50,28 @@ fn store_nav(app: &mut StearmhApp, ui: &mut egui::Ui) {
     theme::gradient(
         painter,
         left,
-        theme::STORE_NAV_LEFT,
-        theme::STORE_NAV_MID,
+        theme::p().store_nav[0],
+        theme::p().store_nav[1],
         true,
     );
     theme::gradient(
         painter,
         right,
-        theme::STORE_NAV_MID,
-        theme::STORE_NAV_RIGHT,
+        theme::p().store_nav[1],
+        theme::p().store_nav[2],
         true,
     );
     painter.rect_stroke(
         rect,
         0,
-        egui::Stroke::new(1.0, Color32::from_black_alpha(80)),
+        egui::Stroke::new(
+            1.0,
+            if theme::p().dark {
+                Color32::from_black_alpha(80)
+            } else {
+                theme::p().store_line
+            },
+        ),
         egui::StrokeKind::Inside,
     );
 
@@ -79,7 +86,7 @@ fn store_nav(app: &mut StearmhApp, ui: &mut egui::Ui) {
         let galley = ui.painter().layout_no_wrap(
             label.to_owned(),
             font(13.0, Weight::Bold),
-            theme::STORE_NAV_TEXT,
+            theme::p().store_nav_text,
         );
         let (r, resp) = ui.allocate_exact_size(
             Vec2::new(galley.size().x + 30.0, 35.0),
@@ -87,13 +94,12 @@ fn store_nav(app: &mut StearmhApp, ui: &mut egui::Ui) {
         );
         if resp.hovered() {
             // Hovered tabs get the light-blue wash from `.store_nav .tab:hover`.
-            ui.painter()
-                .rect_filled(r, 0, Color32::from_rgba_unmultiplied(103, 193, 245, 60));
+            ui.painter().rect_filled(r, 0, theme::p().store_nav_hover);
         }
-        let color = if resp.hovered() {
-            theme::TEXT_BRIGHT
+        let color = if resp.hovered() && theme::p().dark {
+            theme::p().text_bright
         } else {
-            theme::STORE_NAV_TEXT
+            theme::p().store_nav_text
         };
         ui.painter()
             .galley(r.center() - galley.size() / 2.0, galley, color);
@@ -123,9 +129,9 @@ fn store_nav(app: &mut StearmhApp, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         let resp = ui.add(
             egui::TextEdit::singleline(&mut app.store.search_input)
-                .hint_text(RichText::new("search").color(Color32::from_rgb(0x0e, 0x1c, 0x25)))
-                .text_color(theme::TEXT_BRIGHT)
-                .background_color(Color32::from_rgb(0x31, 0x62, 0x82))
+                .hint_text(RichText::new("search").color(theme::p().search_hint))
+                .text_color(theme::p().text_bright)
+                .background_color(theme::p().search_bg)
                 .margin(Margin::symmetric(8, 4))
                 .desired_width(220.0),
         );
@@ -173,7 +179,8 @@ fn home(app: &mut StearmhApp, ui: &mut egui::Ui) {
         }
         Some(Err(e)) => {
             ui.label(
-                RichText::new(format!("The store could not be loaded: {e}")).color(theme::ERROR),
+                RichText::new(format!("The store could not be loaded: {e}"))
+                    .color(theme::p().error),
             );
             if ui.button("Retry").clicked() {
                 app.store.front = None;
@@ -198,45 +205,47 @@ fn home(app: &mut StearmhApp, ui: &mut egui::Ui) {
                 app.store.featured_index = (idx + front.featured.len() - 1) % front.featured.len();
             }
             let w = ui.available_width() - 40.0;
-            egui::Frame::new().fill(theme::STORE_CARD).show(ui, |ui| {
-                ui.set_width(w);
-                ui.horizontal(|ui| {
-                    let img_w = w * 0.65;
-                    let url = item
-                        .large_capsule_image
-                        .clone()
-                        .or_else(|| item.header_image.clone())
-                        .unwrap_or_default();
-                    let resp = ui.add(
-                        egui::Image::new(url)
-                            .fit_to_exact_size(Vec2::new(img_w, img_w * 353.0 / 616.0))
-                            .sense(egui::Sense::click()),
-                    );
-                    if resp
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        open = Some(item.id);
-                    }
-                    ui.vertical(|ui| {
-                        ui.add_space(12.0);
-                        ui.label(
-                            RichText::new(&item.name)
-                                .size(20.0)
-                                .color(theme::TEXT_BRIGHT),
+            egui::Frame::new()
+                .fill(theme::p().store_card)
+                .show(ui, |ui| {
+                    ui.set_width(w);
+                    ui.horizontal(|ui| {
+                        let img_w = w * 0.65;
+                        let url = item
+                            .large_capsule_image
+                            .clone()
+                            .or_else(|| item.header_image.clone())
+                            .unwrap_or_default();
+                        let resp = ui.add(
+                            egui::Image::new(url)
+                                .fit_to_exact_size(Vec2::new(img_w, img_w * 353.0 / 616.0))
+                                .sense(egui::Sense::click()),
                         );
-                        ui.add_space(8.0);
-                        platforms(
-                            ui,
-                            item.windows_available,
-                            item.mac_available,
-                            item.linux_available,
-                        );
-                        ui.add_space(8.0);
-                        price_tag(ui, item);
+                        if resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            open = Some(item.id);
+                        }
+                        ui.vertical(|ui| {
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new(&item.name)
+                                    .size(20.0)
+                                    .color(theme::p().text_bright),
+                            );
+                            ui.add_space(8.0);
+                            platforms(
+                                ui,
+                                item.windows_available,
+                                item.mac_available,
+                                item.linux_available,
+                            );
+                            ui.add_space(8.0);
+                            price_tag(ui, item);
+                        });
                     });
                 });
-            });
             if ui
                 .add(egui::Button::new(RichText::new(">").size(24.0)).frame(false))
                 .clicked()
@@ -258,37 +267,39 @@ fn home(app: &mut StearmhApp, ui: &mut egui::Ui) {
         for row in section.items.chunks(cols).take(3) {
             ui.horizontal(|ui| {
                 for item in row {
-                    egui::Frame::new().fill(theme::STORE_CARD).show(ui, |ui| {
-                        ui.set_width(w);
-                        ui.vertical(|ui| {
-                            let url = item
-                                .header_image
-                                .clone()
-                                .or_else(|| item.large_capsule_image.clone())
-                                .unwrap_or_default();
-                            let resp = ui
-                                .add(
-                                    egui::Image::new(url)
-                                        .fit_to_exact_size(Vec2::new(w, w * 215.0 / 460.0))
-                                        .sense(egui::Sense::click()),
-                                )
-                                .on_hover_text(&item.name)
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
-                            if resp.clicked() {
-                                open = Some(item.id);
-                            }
-                            ui.add_space(2.0);
-                            egui::Frame::new()
-                                .inner_margin(Margin::symmetric(6, 2))
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::Label::new(RichText::new(&item.name).size(12.0))
-                                            .truncate(),
-                                    );
-                                    price_tag(ui, item);
-                                });
+                    egui::Frame::new()
+                        .fill(theme::p().store_card)
+                        .show(ui, |ui| {
+                            ui.set_width(w);
+                            ui.vertical(|ui| {
+                                let url = item
+                                    .header_image
+                                    .clone()
+                                    .or_else(|| item.large_capsule_image.clone())
+                                    .unwrap_or_default();
+                                let resp = ui
+                                    .add(
+                                        egui::Image::new(url)
+                                            .fit_to_exact_size(Vec2::new(w, w * 215.0 / 460.0))
+                                            .sense(egui::Sense::click()),
+                                    )
+                                    .on_hover_text(&item.name)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if resp.clicked() {
+                                    open = Some(item.id);
+                                }
+                                ui.add_space(2.0);
+                                egui::Frame::new()
+                                    .inner_margin(Margin::symmetric(6, 2))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(RichText::new(&item.name).size(12.0))
+                                                .truncate(),
+                                        );
+                                        price_tag(ui, item);
+                                    });
+                            });
                         });
-                    });
                     ui.add_space(gap - ui.spacing().item_spacing.x);
                 }
             });
@@ -305,11 +316,11 @@ fn platforms(ui: &mut egui::Ui, win: bool, mac: bool, linux: bool) {
         for (on, label) in [(win, "Windows"), (mac, "macOS"), (linux, "Linux")] {
             if on {
                 egui::Frame::new()
-                    .fill(theme::STORE_LINE)
+                    .fill(theme::p().store_line)
                     .inner_margin(Margin::symmetric(4, 1))
                     .corner_radius(2)
                     .show(ui, |ui| {
-                        ui.label(RichText::new(label).size(10.5).color(theme::TEXT));
+                        ui.label(RichText::new(label).size(10.5).color(theme::p().text));
                     });
             }
         }
@@ -333,7 +344,7 @@ fn search(app: &mut StearmhApp, ui: &mut egui::Ui, term: &str) {
     let mut open = None;
     for item in items.clone() {
         let resp = egui::Frame::new()
-            .fill(theme::STORE_CARD)
+            .fill(theme::p().store_card)
             .inner_margin(Margin::same(4))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -343,7 +354,7 @@ fn search(app: &mut StearmhApp, ui: &mut egui::Ui, term: &str) {
                             .fit_to_exact_size(Vec2::new(120.0, 45.0)),
                     );
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(&item.name).color(theme::TEXT_BRIGHT));
+                        ui.label(RichText::new(&item.name).color(theme::p().text_bright));
                         platforms(
                             ui,
                             item.platforms.windows,
@@ -355,16 +366,16 @@ fn search(app: &mut StearmhApp, ui: &mut egui::Ui, term: &str) {
                         if let Some(p) = &item.price {
                             ui.label(
                                 RichText::new(store::format_price(p.final_, &p.currency))
-                                    .color(theme::PRICE_TEXT),
+                                    .color(theme::p().price_text),
                             );
                         } else {
-                            ui.label(RichText::new("Free").color(theme::PRICE_TEXT));
+                            ui.label(RichText::new("Free").color(theme::p().price_text));
                         }
                         if let Some(score) = item.metascore.as_ref().filter(|s| !s.is_empty()) {
                             ui.label(
                                 RichText::new(format!("Metascore {score}"))
                                     .size(11.0)
-                                    .color(theme::TEXT_DIM),
+                                    .color(theme::p().text_dim),
                             );
                         }
                     });
@@ -391,7 +402,7 @@ fn app_page(app: &mut StearmhApp, ui: &mut egui::Ui, app_id: u32) {
             return;
         }
         Some(Err(e)) => {
-            ui.label(RichText::new(e).color(theme::ERROR));
+            ui.label(RichText::new(e).color(theme::p().error));
             return;
         }
         Some(Ok(d)) => d.clone(),
@@ -399,7 +410,11 @@ fn app_page(app: &mut StearmhApp, ui: &mut egui::Ui, app_id: u32) {
     let d: &AppDetails = &details;
     let owned = app.library.owned.iter().any(|g| g.app_id == app_id);
 
-    ui.label(RichText::new(&d.name).size(26.0).color(theme::TEXT_BRIGHT));
+    ui.label(
+        RichText::new(&d.name)
+            .size(26.0)
+            .color(theme::p().text_bright),
+    );
     ui.add_space(8.0);
     let total = ui.available_width();
     ui.horizontal_top(|ui| {
@@ -465,14 +480,14 @@ fn app_page(app: &mut StearmhApp, ui: &mut egui::Ui, app_id: u32) {
             ui.horizontal_wrapped(|ui| {
                 for g in d.genres.iter().take(6) {
                     egui::Frame::new()
-                        .fill(theme::STORE_LINE)
+                        .fill(theme::p().store_line)
                         .inner_margin(Margin::symmetric(6, 2))
                         .corner_radius(2)
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new(&g.description)
                                     .size(11.0)
-                                    .color(theme::PRICE_TEXT),
+                                    .color(theme::p().price_text),
                             );
                         });
                 }
@@ -493,14 +508,14 @@ fn app_page(app: &mut StearmhApp, ui: &mut egui::Ui, app_id: u32) {
                 ui.label(
                     RichText::new(format!("{verb} {}", d.name))
                         .size(21.0)
-                        .color(theme::TEXT_BRIGHT),
+                        .color(theme::p().text_bright),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if owned {
                         if theme::steam_button(
                             ui,
                             "In Library",
-                            theme::GREEN,
+                            theme::p().green,
                             Vec2::new(120.0, 32.0),
                         )
                         .clicked()
@@ -511,7 +526,7 @@ fn app_page(app: &mut StearmhApp, ui: &mut egui::Ui, app_id: u32) {
                         if theme::steam_button(
                             ui,
                             "Play Game",
-                            theme::GREEN,
+                            theme::p().green,
                             Vec2::new(120.0, 32.0),
                         )
                         .clicked()
@@ -522,7 +537,7 @@ fn app_page(app: &mut StearmhApp, ui: &mut egui::Ui, app_id: u32) {
                         if theme::steam_button(
                             ui,
                             "Add to Cart",
-                            theme::GREEN,
+                            theme::p().green,
                             Vec2::new(120.0, 32.0),
                         )
                         .on_hover_text("Checkout opens on the Steam website")
@@ -550,8 +565,7 @@ fn app_page(app: &mut StearmhApp, ui: &mut egui::Ui, app_id: u32) {
     {
         let r = frame.response.rect;
         let mut mesh = egui::Mesh::default();
-        let light = Color32::from_rgb(0x57, 0x65, 0x74);
-        let dark = Color32::from_rgb(0x2c, 0x3c, 0x4a);
+        let (light, dark) = theme::p().purchase;
         mesh.colored_vertex(r.left_top(), dark);
         mesh.colored_vertex(r.right_top(), light);
         mesh.colored_vertex(r.left_bottom(), dark);
@@ -565,7 +579,7 @@ fn app_page(app: &mut StearmhApp, ui: &mut egui::Ui, app_id: u32) {
         if theme::steam_button(
             ui,
             "Visit the website",
-            theme::SECONDARY,
+            theme::p().secondary,
             Vec2::new(140.0, 30.0),
         )
         .clicked()
@@ -579,7 +593,7 @@ fn app_page(app: &mut StearmhApp, ui: &mut egui::Ui, app_id: u32) {
         if theme::steam_button(
             ui,
             "Community Hub",
-            theme::SECONDARY,
+            theme::p().secondary,
             Vec2::new(130.0, 30.0),
         )
         .clicked()
@@ -589,7 +603,9 @@ fn app_page(app: &mut StearmhApp, ui: &mut egui::Ui, app_id: u32) {
             )));
         }
         if let Some(m) = &d.metacritic {
-            ui.label(RichText::new(format!("Metacritic: {}", m.score)).color(theme::PRICE_TEXT));
+            ui.label(
+                RichText::new(format!("Metacritic: {}", m.score)).color(theme::p().price_text),
+            );
         }
         if let Some(a) = &d.achievements {
             ui.label(format!("{} Steam Achievements", a.total));
@@ -610,7 +626,7 @@ fn kv(ui: &mut egui::Ui, k: &str, v: &str) {
         return;
     }
     ui.horizontal(|ui| {
-        ui.label(RichText::new(k).size(11.0).color(theme::TEXT_DIM));
-        ui.label(RichText::new(v).size(11.5).color(theme::ACCENT));
+        ui.label(RichText::new(k).size(11.0).color(theme::p().text_dim));
+        ui.label(RichText::new(v).size(11.5).color(theme::p().accent));
     });
 }

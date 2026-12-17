@@ -447,6 +447,8 @@ pub struct Settings {
     pub last_account: Option<String>,
     pub start_minimized: bool,
     pub ui_scale: f32,
+    /// The interface skin: "steam", "rmh" or "aero".
+    pub skin: String,
     pub show_offline_friends: bool,
     pub download_parallelism: usize,
     pub launch_options: BTreeMap<u32, String>,
@@ -462,6 +464,7 @@ impl Default for Settings {
             last_account: None,
             start_minimized: false,
             ui_scale: 1.0,
+            skin: "steam".into(),
             show_offline_friends: true,
             download_parallelism: 16,
             launch_options: BTreeMap::new(),

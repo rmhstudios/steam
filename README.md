@@ -45,22 +45,36 @@ games that STEArMh downloads, and STEArMh recognises the official client's.
 See [docs/PARITY.md](docs/PARITY.md) for where STEArMh stands against the
 official client, and what is still missing.
 
-## Look and feel
+## Skins
 
-The UI follows the current Steam client and store design (the "v7" store).
-Colours, sizes and weights are taken from Steam's public stylesheets.
+Pick a skin in **Settings → Interface → Skin**. It applies immediately and is
+remembered.
 
-Steam uses **Motiva Sans**, a commercial typeface licensed to Valve, so it
-cannot be redistributed here. STEArMh handles this in two steps:
+| Skin | Look |
+| --- | --- |
+| **Steam** (default) | The current Steam client and store design (the "v7" store). Colours, sizes and weights are taken from Steam's public stylesheets. |
+| **RMH Studios** | After [rmhstudios.com](https://rmhstudios.com): warm paper with a dotted grid, floating white cards with soft shadows, pill buttons and a burnt-orange accent. |
+| **Frutiger Aero** | Windows 7-era glass: a sky backdrop with bubbles and a green hill, translucent panels, glossy buttons and a smoked-glass taskbar. |
 
-1. It bundles **Lato** (SIL Open Font License; see
-   `crates/stearmh-app/assets/fonts/LICENSE-Lato-OFL.txt`), which has very
-   similar proportions.
-2. At start-up a background thread looks for a licensed copy of Motiva Sans
-   that you have installed as a system font, or in a folder named by
-   `STEARMH_FONT_DIR`, and uses it if found. Nothing is downloaded. The Steam
-   client keeps its own copy inside an encrypted file, which STEArMh does not
-   unpack.
+The embedded Steam pages follow the skin too: their backgrounds, links,
+buttons and fonts are retinted, while game artwork is left untouched.
+
+### Fonts
+
+Each skin prefers a typeface that cannot be redistributed, and bundles a
+free fallback (all under the SIL Open Font License; see
+`crates/stearmh-app/assets/fonts/`):
+
+| Skin | Preferred, if installed | Bundled fallback |
+| --- | --- | --- |
+| Steam | Motiva Sans | Lato |
+| RMH Studios | PP Neue Montreal | Inter (subset to Latin, Greek and Cyrillic) |
+| Frutiger Aero | Segoe UI (included with Windows) | Selawik, Microsoft's open Segoe UI stand-in |
+
+At start-up a background thread looks for the preferred typefaces among your
+system fonts, or in a folder named by `STEARMH_FONT_DIR`, and uses them if
+found. Nothing is downloaded. The Steam client keeps its own copy of Motiva
+Sans inside an encrypted file, which STEArMh does not unpack.
 
 ## Download
 
@@ -114,7 +128,8 @@ The binary is `target/release/stearmh`.
 | --- | --- |
 | `--offline` | Start without signing in, using installed games only |
 | `STEARMH_RENDERER=glow` | Use OpenGL instead of wgpu (for old GPUs or VMs) |
-| `STEARMH_FONT_DIR=/path` | A folder containing `MotivaSans-*.ttf` |
+| `STEARMH_SKIN=steam\|rmh\|aero` | Use a skin for this run without changing settings |
+| `STEARMH_FONT_DIR=/path` | A folder with Motiva Sans, PP Neue Montreal or Segoe UI font files |
 | `STEARMH_WAYLAND=1` | Linux: use native Wayland. The store and community then use the native pages |
 | `RUST_LOG=stearmh_app=debug,stearmh_steam=debug` | Verbose logging |
 | `HTTPS_PROXY` / `NO_PROXY` | Honoured for all connections |

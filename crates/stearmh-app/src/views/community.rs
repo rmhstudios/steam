@@ -8,12 +8,16 @@ use crate::fonts::RichWeight;
 use crate::theme;
 
 fn link_card(ui: &mut egui::Ui, title: &str, body: &str, url: &str) {
-    let resp = theme::card_frame(theme::STORE_CARD)
+    let resp = theme::card_frame(theme::p().store_card)
         .show(ui, |ui| {
             ui.set_width(280.0);
             ui.set_height(80.0);
-            ui.label(RichText::new(title).size(16.0).color(theme::TEXT_BRIGHT));
-            ui.label(RichText::new(body).size(12.0).color(theme::TEXT_DIM));
+            ui.label(
+                RichText::new(title)
+                    .size(16.0)
+                    .color(theme::p().text_bright),
+            );
+            ui.label(RichText::new(body).size(12.0).color(theme::p().text_dim));
         })
         .response
         .interact(egui::Sense::click())
@@ -27,7 +31,7 @@ pub fn show(app: &mut StearmhApp, ui: &mut egui::Ui) {
     egui::CentralPanel::default()
         .frame(
             egui::Frame::new()
-                .fill(theme::STORE_BG)
+                .fill(theme::p().store_bg)
                 .inner_margin(Margin::same(24)),
         )
         .show(ui, |ui| {
@@ -35,11 +39,11 @@ pub fn show(app: &mut StearmhApp, ui: &mut egui::Ui) {
                 ui.label(
                     RichText::new("Community Activity")
                         .size(24.0)
-                        .color(theme::TEXT_BRIGHT),
+                        .color(theme::p().text_bright),
                 );
                 ui.label(
                     RichText::new("What your friends are playing right now.")
-                        .color(theme::TEXT_DIM),
+                        .color(theme::p().text_dim),
                 );
                 ui.add_space(12.0);
                 let mut playing: Vec<_> = app
@@ -56,7 +60,7 @@ pub fn show(app: &mut StearmhApp, ui: &mut egui::Ui) {
                 }
                 for p in playing {
                     let app_id = p.game_app_id.unwrap_or_default();
-                    theme::card_frame(theme::STORE_CARD).show(ui, |ui| {
+                    theme::card_frame(theme::p().store_card).show(ui, |ui| {
                         ui.set_width(ui.available_width().min(720.0));
                         ui.horizontal(|ui| {
                             ui.add(
@@ -66,7 +70,7 @@ pub fn show(app: &mut StearmhApp, ui: &mut egui::Ui) {
                             ui.vertical(|ui| {
                                 ui.label(
                                     RichText::new(p.name.clone().unwrap_or_default())
-                                        .color(theme::IN_GAME)
+                                        .color(theme::p().in_game)
                                         .bold(),
                                 );
                                 ui.label(format!(
@@ -130,7 +134,7 @@ pub fn profile(app: &mut StearmhApp, ui: &mut egui::Ui) {
     egui::CentralPanel::default()
         .frame(
             egui::Frame::new()
-                .fill(theme::STORE_BG)
+                .fill(theme::p().store_bg)
                 .inner_margin(Margin::same(24)),
         )
         .show(ui, |ui| {
@@ -150,12 +154,12 @@ pub fn profile(app: &mut StearmhApp, ui: &mut egui::Ui) {
                         ui.label(
                             RichText::new(&session.persona_name)
                                 .size(28.0)
-                                .color(theme::TEXT_BRIGHT),
+                                .color(theme::p().text_bright),
                         );
-                        ui.label(RichText::new(session.state.label()).color(theme::ONLINE));
+                        ui.label(RichText::new(session.state.label()).color(theme::p().online));
                         ui.label(
                             RichText::new(format!("Account: {}", session.account))
-                                .color(theme::TEXT_DIM),
+                                .color(theme::p().text_dim),
                         );
                         ui.label(
                             RichText::new(format!(
@@ -163,7 +167,7 @@ pub fn profile(app: &mut StearmhApp, ui: &mut egui::Ui) {
                                 session.steam_id,
                                 session.steam_id.steam3()
                             ))
-                            .color(theme::TEXT_DIM),
+                            .color(theme::p().text_dim),
                         );
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
@@ -210,10 +214,14 @@ pub fn profile(app: &mut StearmhApp, ui: &mut egui::Ui) {
                         ),
                         ("Installed", app.library.installed.len().to_string()),
                     ] {
-                        theme::card_frame(theme::STORE_CARD).show(ui, |ui| {
+                        theme::card_frame(theme::p().store_card).show(ui, |ui| {
                             ui.set_width(140.0);
-                            ui.label(RichText::new(value).size(24.0).color(theme::TEXT_BRIGHT));
-                            ui.label(RichText::new(label).color(theme::TEXT_DIM));
+                            ui.label(
+                                RichText::new(value)
+                                    .size(24.0)
+                                    .color(theme::p().text_bright),
+                            );
+                            ui.label(RichText::new(label).color(theme::p().text_dim));
                         });
                     }
                 });
@@ -231,7 +239,7 @@ pub fn profile(app: &mut StearmhApp, ui: &mut egui::Ui) {
                 }
                 let mut open = None;
                 for g in recent.iter().take(10) {
-                    let resp = theme::card_frame(theme::STORE_CARD)
+                    let resp = theme::card_frame(theme::p().store_card)
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width().min(720.0));
                             ui.horizontal(|ui| {
@@ -241,7 +249,9 @@ pub fn profile(app: &mut StearmhApp, ui: &mut egui::Ui) {
                                 );
                                 ui.vertical(|ui| {
                                     ui.label(
-                                        RichText::new(&g.name).size(15.0).color(theme::TEXT_BRIGHT),
+                                        RichText::new(&g.name)
+                                            .size(15.0)
+                                            .color(theme::p().text_bright),
                                     );
                                     ui.label(format!(
                                         "{} on record  •  {} past 2 weeks",
@@ -253,7 +263,7 @@ pub fn profile(app: &mut StearmhApp, ui: &mut egui::Ui) {
                                             "last played on {}",
                                             theme::date(u64::from(g.last_played))
                                         ))
-                                        .color(theme::TEXT_DIM),
+                                        .color(theme::p().text_dim),
                                     );
                                 });
                             });

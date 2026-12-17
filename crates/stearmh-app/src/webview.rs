@@ -13,6 +13,8 @@ use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use eframe::egui;
+
+use crate::theme::Skin;
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::{Rect, WebContext, WebView, WebViewBuilder};
 
@@ -40,13 +42,87 @@ pub enum WebEvent {
 /// Applied to every page: the client has its own top navigation, so the
 /// website's global header and "Install Steam" prompts are hidden, as in the
 /// official client.
-const CLIENT_STYLE: &str = r#"
+const CLIENT_CSS: &str = "
+#global_header, .responsive_header, .header_installsteam_btn,
+#footer_spacer.home_page_gutter_spacer { display: none !important; }
+html, body { scrollbar-color: #4b5f78 transparent; }
+";
+
+/// The RMH Studios skin: warm ink with the dotted grid, burnt-orange accents,
+/// pill buttons. Artwork and text colours are left alone so pages stay
+/// readable.
+const RMH_CSS: &str = r#"
+body, body.v6, body.v7, body.responsive_page {
+  background-color: #16171a !important;
+  background-image: radial-gradient(rgba(239, 238, 234, .07) 1px, transparent 1.2px) !important;
+  background-size: 22px 22px !important;
+  font-family: "PP Neue Montreal", Inter, system-ui, sans-serif !important;
+}
+#footer { background: #0f1012 !important; }
+a:not([class*="btn"]):not([class*="capsule"]) { color: #f08a5d; }
+html, body { scrollbar-color: #b33507 rgba(255, 255, 255, .06) !important; }
+.btn_green_steamui > span, .btn_green_steamui, .btn_blue_steamui > span, .btn_blue_steamui {
+  background: #b33507 !important; color: #fff !important; border-radius: 999px !important;
+}
+.discount_pct, .discount_block .discount_pct { background: #b33507 !important; color: #fff !important; }
+"#;
+
+/// The Frutiger Aero skin: a deep sky gradient, sky-blue links and glossy
+/// Windows 7 buttons.
+const AERO_CSS: &str = r#"
+body, body.v6, body.v7, body.responsive_page {
+  background-color: #0c2f57 !important;
+  background-image: radial-gradient(ellipse 1200px 500px at 50% -10%, rgba(140, 210, 255, .55), rgba(140, 210, 255, 0) 70%),
+    linear-gradient(180deg, #10508f 0px, #0c3a6c 420px, #0a2a4e 1200px) !important;
+  background-attachment: fixed !important;
+  font-family: "Segoe UI", Selawik, "Motiva Sans", Arial, sans-serif !important;
+}
+#footer { background: rgba(6, 26, 50, .85) !important; }
+a:not([class*="btn"]):not([class*="capsule"]) { color: #8fd3ff; }
+html, body { scrollbar-color: #7cc4f5 rgba(255, 255, 255, .08) !important; }
+.btn_green_steamui > span, .btn_green_steamui {
+  background: linear-gradient(180deg, #a2e46e 0%, #6fc23d 49%, #4ea520 51%, #3b9a1c 100%) !important;
+  color: #fff !important; border-radius: 4px !important;
+  box-shadow: inset 0 1px rgba(255, 255, 255, .6), 0 1px 3px rgba(0, 0, 0, .4);
+}
+.btn_blue_steamui > span, .btn_blue_steamui, .btnv6_blue_hoverfade > span {
+  background: linear-gradient(180deg, #8ccdfa 0%, #4aa6ec 49%, #2a84d6 51%, #1c6ec6 100%) !important;
+  color: #fff !important; border-radius: 4px !important;
+}
+.discount_pct, .discount_block .discount_pct { background: #4cb026 !important; color: #fff !important; }
+"#;
+
+/// The page script that installs the client and skin styles.
+fn client_script(skin: Skin) -> String {
+    let skin_css = match skin {
+        Skin::Steam => "",
+        Skin::Rmh => RMH_CSS,
+        Skin::Aero => AERO_CSS,
+    };
+    CLIENT_SCRIPT.replace("__CSS__", &js_string(&format!("{CLIENT_CSS}{skin_css}")))
+}
+
+/// Quotes `s` as a JavaScript string literal.
+fn js_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => {}
+            '<' => out.push_str("\\u003c"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+const CLIENT_SCRIPT: &str = r#"
 (function () {
-  const css = `
-    #global_header, .responsive_header, .header_installsteam_btn,
-    #footer_spacer.home_page_gutter_spacer { display: none !important; }
-    html, body { scrollbar-color: #4b5f78 transparent; }
-  `;
+  const css = __CSS__;
   function add() {
     if (document.getElementById('stearmh-client-style')) return;
     const style = document.createElement('style');
@@ -104,14 +180,19 @@ pub struct WebPane {
 impl WebPane {
     /// Creates the pane as a child of the app window. Cookies and storage
     /// live in `data_dir`, separate from any other browser.
-    pub fn new(frame: &eframe::Frame, url: &str, data_dir: &Path) -> Result<Self, String> {
+    pub fn new(
+        frame: &eframe::Frame,
+        url: &str,
+        data_dir: &Path,
+        skin: Skin,
+    ) -> Result<Self, String> {
         let _ = std::fs::create_dir_all(data_dir);
         let mut context = WebContext::new(Some(data_dir.to_owned()));
         let (tx, events) = channel::<WebEvent>();
         let nav_tx: Sender<WebEvent> = tx.clone();
         let view = WebViewBuilder::new_with_web_context(&mut context)
             .with_url(url)
-            .with_initialization_script(CLIENT_STYLE)
+            .with_initialization_script(client_script(skin))
             .with_background_color((0x1b, 0x28, 0x38, 0xff))
             .with_visible(false)
             .with_navigation_handler(move |url| match classify(&url) {
@@ -275,6 +356,19 @@ pub fn pump() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_script_quotes_css() {
+        assert_eq!(
+            js_string("a\"b\\c\n</style>"),
+            "\"a\\\"b\\\\c\\n\\u003c/style>\""
+        );
+        for skin in Skin::ALL {
+            let script = client_script(skin);
+            assert!(!script.contains("__CSS__"));
+            assert!(script.contains("global_header"));
+        }
+    }
 
     #[test]
     fn navigation_policy() {
