@@ -149,6 +149,28 @@ pub struct StearmhApp {
     pub settings_open: bool,
     pub about_open: bool,
     pub settings_draft: Option<Settings>,
+    pub web: WebState,
+}
+
+/// The embedded Steam web pages (see [`crate::webview`]).
+#[derive(Default)]
+pub struct WebState {
+    /// Whether the platform can host a webview at all.
+    pub supported: bool,
+    pub pane: Option<crate::webview::WebPane>,
+    /// Set when creating the pane failed; the native pages are used instead.
+    pub failed: bool,
+    /// The location the pane was last pointed at.
+    pub shown_for: Option<Location>,
+    /// A web session that arrived before the pane existed.
+    pub pending_session: Option<(u64, String)>,
+}
+
+impl WebState {
+    /// Whether the embedded pages are in use (otherwise native fallbacks).
+    pub fn active(&self) -> bool {
+        self.supported && !self.failed
+    }
 }
 
 impl StearmhApp {
@@ -223,6 +245,10 @@ impl StearmhApp {
             settings_open: false,
             about_open: false,
             settings_draft: None,
+            web: WebState {
+                supported: crate::webview::init_platform(),
+                ..Default::default()
+            },
         }
     }
 
@@ -313,6 +339,9 @@ impl StearmhApp {
                     }
                 }
                 Update::LoggedIn { steam_id, account } => {
+                    if self.web.active() {
+                        self.send(Command::WebSession);
+                    }
                     self.login.password.clear();
                     self.login.code.clear();
                     self.login.stage = LoginStage::Idle;
@@ -344,7 +373,18 @@ impl StearmhApp {
                         self.toast(reason, true);
                     }
                 }
+                Update::WebSession {
+                    steam_id,
+                    access_token,
+                } => match &self.web.pane {
+                    Some(pane) => pane.sign_in(steam_id.0, &access_token),
+                    None => self.web.pending_session = Some((steam_id.0, access_token)),
+                },
                 Update::LoggedOut => {
+                    self.web.pending_session = None;
+                    if let Some(pane) = &self.web.pane {
+                        pane.sign_out();
+                    }
                     self.session = None;
                     self.offline = None;
                     self.library.owned.clear();
@@ -601,22 +641,31 @@ impl StearmhApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let back =
-                        ui.add_enabled(!self.back.is_empty(), egui::Button::new("<").frame(false));
-                    if back.clicked()
-                        && let Some(prev) = self.back.pop()
-                    {
-                        self.forward
-                            .push(std::mem::replace(&mut self.location, prev));
+                    // On a Steam web page the arrows drive its history, as in
+                    // the official client.
+                    let on_web = self.web.pane.as_ref().is_some_and(|p| p.is_visible());
+                    let back = ui.add_enabled(
+                        on_web || !self.back.is_empty(),
+                        egui::Button::new("<").frame(false),
+                    );
+                    if back.clicked() {
+                        if let (true, Some(pane)) = (on_web, &self.web.pane) {
+                            pane.back();
+                        } else if let Some(prev) = self.back.pop() {
+                            self.forward
+                                .push(std::mem::replace(&mut self.location, prev));
+                        }
                     }
                     let fwd = ui.add_enabled(
-                        !self.forward.is_empty(),
+                        on_web || !self.forward.is_empty(),
                         egui::Button::new(">").frame(false),
                     );
-                    if fwd.clicked()
-                        && let Some(next) = self.forward.pop()
-                    {
-                        self.back.push(std::mem::replace(&mut self.location, next));
+                    if fwd.clicked() {
+                        if let (true, Some(pane)) = (on_web, &self.web.pane) {
+                            pane.forward();
+                        } else if let Some(next) = self.forward.pop() {
+                            self.back.push(std::mem::replace(&mut self.location, next));
+                        }
                     }
                     ui.add_space(16.0);
                     let profile_label = self
@@ -728,6 +777,159 @@ impl StearmhApp {
             });
     }
 
+    /// The Steam web page for the current location.
+    fn web_url(&self) -> String {
+        match (&self.location.tab, &self.location.store) {
+            (Tab::Store, StorePage::App(id)) => format!("https://store.steampowered.com/app/{id}/"),
+            (Tab::Store, StorePage::Search(term)) => format!(
+                "https://store.steampowered.com/search/?term={}",
+                url::form_urlencoded::byte_serialize(term.as_bytes()).collect::<String>()
+            ),
+            (Tab::Community, _) => "https://steamcommunity.com/".into(),
+            (Tab::Profile, _) => match &self.session {
+                Some(s) => format!("https://steamcommunity.com/profiles/{}/", s.steam_id.0),
+                None => "https://steamcommunity.com/".into(),
+            },
+            _ => "https://store.steampowered.com/".into(),
+        }
+    }
+
+    /// Shows the embedded Steam page for the current tab. Returns false when
+    /// the webview cannot be used, so the native page is drawn instead.
+    fn web_page(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) -> bool {
+        if self.web.pane.is_none() {
+            let dir = self.dirs.data.join("webview");
+            match crate::webview::WebPane::new(frame, &self.web_url(), &dir) {
+                Ok(pane) => {
+                    if let Some((id, token)) = self.web.pending_session.take() {
+                        pane.sign_in(id, &token);
+                    }
+                    self.web.pane = Some(pane);
+                    self.web.shown_for = Some(self.location.clone());
+                }
+                Err(e) => {
+                    tracing::warn!("embedded browser unavailable, using built-in pages: {e}");
+                    self.web.failed = true;
+                    return false;
+                }
+            }
+        }
+        if self.web.shown_for.as_ref() != Some(&self.location) {
+            let url = self.web_url();
+            if let Some(pane) = &mut self.web.pane {
+                pane.navigate(&url);
+            }
+            self.web.shown_for = Some(self.location.clone());
+        }
+        // egui menus and dialogs are drawn under the native webview, so it
+        // steps aside while one is open.
+        let overlay = ui.ctx().any_popup_open()
+            || self.settings_open
+            || self.about_open
+            || self.library.properties_for.is_some()
+            || self.library.confirm_uninstall.is_some();
+        let ppp = ui.ctx().pixels_per_point();
+        let pane = self.web.pane.as_mut().expect("pane created above");
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(theme::STORE_BG))
+            .show(ui, |ui| {
+                let rect = ui.max_rect();
+                if overlay {
+                    pane.hide();
+                } else {
+                    pane.show_at(rect, ppp);
+                }
+            });
+        if cfg!(target_os = "linux") {
+            // WebKitGTK only paints and handles input while GTK runs.
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        }
+        true
+    }
+
+    /// Handles links and requests raised by the embedded pages.
+    fn web_events(&mut self, ctx: &egui::Context) {
+        let events = self.web.pane.as_ref().map(|p| p.poll()).unwrap_or_default();
+        for event in events {
+            match event {
+                crate::webview::WebEvent::External(url) => {
+                    if !url.is_empty() {
+                        ctx.open_url(egui::OpenUrl::new_tab(url));
+                    }
+                }
+                crate::webview::WebEvent::SteamLink(link) => self.steam_link(ctx, &link),
+            }
+        }
+    }
+
+    /// Acts on a `steam://` link the way the official client does.
+    fn steam_link(&mut self, ctx: &egui::Context, link: &str) {
+        let rest = link.trim_start_matches("steam://");
+        let (command, arg) = rest.split_once('/').unwrap_or((rest, ""));
+        let id = || {
+            arg.split(['/', '?'])
+                .next()
+                .and_then(|x| x.parse::<u32>().ok())
+        };
+        match command.to_ascii_lowercase().as_str() {
+            "openurl" | "openurl_external" => {
+                if crate::webview::is_allowed(arg) {
+                    let tab = if arg.contains("steamcommunity.com") {
+                        Tab::Community
+                    } else {
+                        Tab::Store
+                    };
+                    self.go_tab(tab);
+                    self.web.shown_for = Some(self.location.clone());
+                    if let Some(pane) = &mut self.web.pane {
+                        pane.navigate(arg);
+                    }
+                } else if arg.starts_with("https://") {
+                    ctx.open_url(egui::OpenUrl::new_tab(arg));
+                }
+            }
+            "install" => {
+                if let Some(app_id) = id() {
+                    self.open_library_game(app_id);
+                    if !self.library.installed.contains_key(&app_id) {
+                        self.send(Command::Install {
+                            app_id,
+                            library: None,
+                        });
+                    }
+                }
+            }
+            "run" | "rungameid" | "launch" => {
+                if let Some(app_id) = id() {
+                    if self.library.installed.contains_key(&app_id) {
+                        self.send(Command::Launch(app_id));
+                    } else {
+                        self.open_library_game(app_id);
+                    }
+                }
+            }
+            "store" | "advertise" => {
+                if let Some(app_id) = id() {
+                    self.open_store_app(app_id);
+                }
+            }
+            "nav" if arg.starts_with("games/details/") => {
+                if let Ok(app_id) = arg.trim_start_matches("games/details/").parse::<u32>() {
+                    self.open_library_game(app_id);
+                }
+            }
+            "url" if arg.starts_with("StoreAppPage/") => {
+                if let Ok(app_id) = arg.trim_start_matches("StoreAppPage/").parse::<u32>() {
+                    self.open_store_app(app_id);
+                }
+            }
+            _ => self.toast(
+                format!("This Steam link isn't supported yet: {link}"),
+                false,
+            ),
+        }
+    }
+
     fn toasts(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
         self.toasts.retain(|t| t.until > now);
@@ -788,11 +990,16 @@ fn merge_persona(into: &mut Persona, p: Persona) {
 }
 
 impl eframe::App for StearmhApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.handle_updates(&ctx);
 
+        crate::webview::pump();
+        self.web_events(&ctx);
         if self.session.is_none() && self.offline.is_none() {
+            if let Some(pane) = &mut self.web.pane {
+                pane.hide();
+            }
             views::login::show(self, ui);
             self.toasts(&ctx);
             return;
@@ -804,12 +1011,23 @@ impl eframe::App for StearmhApp {
         if self.friends.open {
             views::friends::panel(self, ui);
         }
-        match self.location.tab {
-            Tab::Store => views::store::show(self, ui),
-            Tab::Library => views::library::show(self, ui),
-            Tab::Community => views::community::show(self, ui),
-            Tab::Profile => views::community::profile(self, ui),
-            Tab::Downloads => views::downloads::show(self, ui),
+        let web_tab = matches!(
+            self.location.tab,
+            Tab::Store | Tab::Community | Tab::Profile
+        );
+        if web_tab && self.web.active() && self.web_page(ui, frame) {
+            // The embedded Steam page fills the central panel.
+        } else {
+            if let Some(pane) = &mut self.web.pane {
+                pane.hide();
+            }
+            match self.location.tab {
+                Tab::Store => views::store::show(self, ui),
+                Tab::Library => views::library::show(self, ui),
+                Tab::Community => views::community::show(self, ui),
+                Tab::Profile => views::community::profile(self, ui),
+                Tab::Downloads => views::downloads::show(self, ui),
+            }
         }
         views::friends::chat_windows(self, &ctx);
         views::settings::window(self, &ctx);

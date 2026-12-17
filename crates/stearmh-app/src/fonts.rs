@@ -5,10 +5,11 @@
 //!
 //! 1. At start-up the UI uses the bundled Lato (SIL Open Font License), which
 //!    has very similar proportions.
-//! 2. A background thread looks for Motiva Sans files that are already on the
-//!    machine: a local Steam install ships them, or the user may have them
-//!    installed as system fonts, or point `STEARMH_FONT_DIR` at a folder. When
-//!    found, they replace Lato on the fly. Nothing is downloaded.
+//! 2. A background thread looks for a licensed copy of Motiva Sans that the
+//!    user has installed as a system font, or in a folder named by
+//!    `STEARMH_FONT_DIR`. When found, it replaces Lato on the fly. Nothing is
+//!    downloaded. (The Steam client keeps its copy inside an encrypted
+//!    container, which STEArMh deliberately does not unpack.)
 //!
 //! Each weight is its own egui font family; use [`font`] or [`RichWeight`].
 
@@ -145,7 +146,7 @@ pub fn install(ctx: &egui::Context) {
         .name("font-scan".into())
         .spawn(move || {
             if let Some(set) = find_motiva() {
-                tracing::info!("using {} from the local Steam install", set.name);
+                tracing::info!("using locally installed {}", set.name);
                 ctx.set_fonts(set.definitions());
                 ctx.request_repaint();
             } else {
@@ -163,7 +164,6 @@ fn search_roots() -> Vec<PathBuf> {
     if let Some(dir) = std::env::var_os("STEARMH_FONT_DIR") {
         roots.push(PathBuf::from(dir));
     }
-    roots.extend(stearmh_library::steam_install_candidates());
     if let Some(base) = directories::BaseDirs::new() {
         let home = base.home_dir();
         if cfg!(target_os = "macos") {

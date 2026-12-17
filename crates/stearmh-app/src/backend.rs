@@ -40,6 +40,9 @@ pub enum Command {
     Logout {
         forget: bool,
     },
+    /// Mint a web access token so the embedded store and community pages
+    /// are signed in.
+    WebSession,
     LoadStoreFront,
     StoreSearch(String),
     LoadAppDetails(u32),
@@ -98,6 +101,11 @@ pub enum Update {
         account: String,
     },
     PersonaName(String),
+    /// A web access token for the embedded Steam pages.
+    WebSession {
+        steam_id: SteamId,
+        access_token: String,
+    },
     /// Session ended. `reconnecting` means STEArMh is trying to restore it.
     Disconnected {
         reason: String,
@@ -310,6 +318,19 @@ async fn handle(s: S, cmd: Command) {
                 credentials::delete_refresh_token(&account);
             }
             s.emit(Update::LoggedOut);
+        }
+        Command::WebSession => {
+            let tokens = s.session_tokens.lock().expect("tokens lock").clone();
+            if let (Ok(client), Some((_, refresh))) = (s.logged_in_client(), tokens) {
+                let steam_id = client.steam_id();
+                match stearmh_steam::auth::web_access_token(&client, &refresh, steam_id).await {
+                    Ok(access_token) => s.emit(Update::WebSession {
+                        steam_id,
+                        access_token,
+                    }),
+                    Err(e) => tracing::warn!("web sign-in failed: {e}"),
+                }
+            }
         }
         Command::LoadStoreFront => {
             let r = store::front_page(&s.locale())

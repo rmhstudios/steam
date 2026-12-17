@@ -241,86 +241,108 @@ pub fn chat_windows(app: &mut StearmhApp, ctx: &egui::Context) {
         let status = status_text(persona.as_ref(), app);
         let mut open = true;
         let mut send = None;
-        egui::Window::new(&name)
-            .id(egui::Id::unique(("chat", id.0)))
-            .open(&mut open)
-            .default_size([380.0, 460.0])
-            .min_width(300.0)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if let Some(p) = &persona {
-                        ui.add(
-                            egui::Image::new(p.avatar_url()).fit_to_exact_size(Vec2::splat(36.0)),
-                        );
-                    }
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(&name)
-                                .color(status_color(persona.as_ref()))
-                                .bold(),
-                        );
-                        ui.label(
-                            RichText::new(status.replace('\n', " · "))
-                                .size(11.0)
-                                .color(theme::TEXT_DIM),
-                        );
-                    });
-                });
-                ui.separator();
-                let chat = app.friends.chats.get_mut(&id).expect("chat exists");
-                chat.unread = 0;
-                let input_h = 70.0;
-                ScrollArea::vertical()
-                    .stick_to_bottom(true)
-                    .auto_shrink(false)
-                    .max_height(ui.available_height() - input_h)
+        // Each chat is its own OS window, as in Steam. That also keeps it
+        // above the embedded store and community pages.
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of(("chat", id.0)),
+            egui::ViewportBuilder::default()
+                .with_title(format!("{name} - Chat"))
+                .with_inner_size([380.0, 460.0])
+                .with_min_inner_size([300.0, 300.0]),
+            |ui, _class| {
+                if ui.ctx().input(|i| i.viewport().close_requested()) {
+                    open = false;
+                }
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::new()
+                            .fill(theme::PANEL)
+                            .inner_margin(egui::Margin::same(10)),
+                    )
                     .show(ui, |ui| {
-                        let mut last_from = None;
-                        for line in &chat.lines {
-                            if last_from != Some(line.from) {
-                                ui.add_space(6.0);
-                                let (who, color) = if line.from == me {
-                                    (my_name.as_str(), theme::ACCENT)
-                                } else {
-                                    (name.as_str(), theme::ONLINE)
-                                };
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(who).color(color).bold());
+                        ui.horizontal(|ui| {
+                            if let Some(p) = &persona {
+                                ui.add(
+                                    egui::Image::new(p.avatar_url())
+                                        .fit_to_exact_size(Vec2::splat(36.0)),
+                                );
+                            }
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(&name)
+                                        .color(status_color(persona.as_ref()))
+                                        .bold(),
+                                );
+                                ui.label(
+                                    RichText::new(status.replace('\n', " · "))
+                                        .size(11.0)
+                                        .color(theme::TEXT_DIM),
+                                );
+                            });
+                        });
+                        ui.separator();
+                        let chat = app.friends.chats.get_mut(&id).expect("chat exists");
+                        chat.unread = 0;
+                        let input_h = 70.0;
+                        ScrollArea::vertical()
+                            .stick_to_bottom(true)
+                            .auto_shrink(false)
+                            .max_height(ui.available_height() - input_h)
+                            .show(ui, |ui| {
+                                let mut last_from = None;
+                                for line in &chat.lines {
+                                    if last_from != Some(line.from) {
+                                        ui.add_space(6.0);
+                                        let (who, color) = if line.from == me {
+                                            (my_name.as_str(), theme::ACCENT)
+                                        } else {
+                                            (name.as_str(), theme::ONLINE)
+                                        };
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(who).color(color).bold());
+                                            ui.label(
+                                                RichText::new(theme::date(u64::from(
+                                                    line.timestamp,
+                                                )))
+                                                .size(10.0)
+                                                .color(theme::TEXT_DIM),
+                                            );
+                                        });
+                                        last_from = Some(line.from);
+                                    }
+                                    ui.add(egui::Label::new(&line.text).wrap());
+                                }
+                                if chat.typing_until.is_some_and(|t| t > Instant::now()) {
                                     ui.label(
-                                        RichText::new(theme::date(u64::from(line.timestamp)))
-                                            .size(10.0)
+                                        RichText::new(format!("{name} is typing…"))
+                                            .italics()
+                                            .size(11.0)
                                             .color(theme::TEXT_DIM),
                                     );
-                                });
-                                last_from = Some(line.from);
-                            }
-                            ui.add(egui::Label::new(&line.text).wrap());
-                        }
-                        if chat.typing_until.is_some_and(|t| t > Instant::now()) {
-                            ui.label(
-                                RichText::new(format!("{name} is typing…"))
-                                    .italics()
-                                    .size(11.0)
-                                    .color(theme::TEXT_DIM),
+                                }
+                            });
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            let resp = ui.add(
+                                egui::TextEdit::multiline(&mut chat.input)
+                                    .desired_rows(2)
+                                    .desired_width(ui.available_width() - 60.0)
+                                    .hint_text("Type a message"),
                             );
-                        }
+                            let enter = resp.has_focus()
+                                && ui.input(|i| {
+                                    i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
+                                });
+                            if (ui.button("Send").clicked() || enter)
+                                && !chat.input.trim().is_empty()
+                            {
+                                send = Some(chat.input.trim().to_owned());
+                                chat.input.clear();
+                            }
+                        });
                     });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    let resp = ui.add(
-                        egui::TextEdit::multiline(&mut chat.input)
-                            .desired_rows(2)
-                            .desired_width(ui.available_width() - 60.0)
-                            .hint_text("Type a message"),
-                    );
-                    let enter = resp.has_focus()
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
-                    if (ui.button("Send").clicked() || enter) && !chat.input.trim().is_empty() {
-                        send = Some(chat.input.trim().to_owned());
-                        chat.input.clear();
-                    }
-                });
-            });
+            },
+        );
         if let Some(text) = send {
             app.send(Command::SendChat { to: id, text });
         }
