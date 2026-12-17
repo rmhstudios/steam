@@ -16,6 +16,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
 
 jobs:
   build:
@@ -41,6 +43,7 @@ jobs:
             target: aarch64-apple-darwin
             extra_target: x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       # This repository uses SHA-256 object IDs, which actions/checkout
       # cannot fetch yet, so check out with plain git.
@@ -63,18 +66,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+          cache-on-failure: true
 
-      - name: Run tests
-        if: matrix.name != 'windows-aarch64'
-        run: cargo test --workspace --locked --release
-
+      # One invocation for both macOS targets lets Cargo build them in
+      # parallel instead of one after the other.
       - name: Build
         shell: bash
         run: |
-          cargo build --release --locked -p stearmh-app --target ${{ matrix.target }}
-          if [ -n "${{ matrix.extra_target }}" ]; then
-            cargo build --release --locked -p stearmh-app --target ${{ matrix.extra_target }}
-          fi
+          cargo build --release --locked -p stearmh-app \
+            --target ${{ matrix.target }} \
+            ${{ matrix.extra_target && format('--target {0}', matrix.extra_target) || '' }}
 
       - name: Package
         id: package
@@ -114,10 +115,42 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # Tests run in the fast dev profile, in parallel with the release builds,
+  # instead of rebuilding everything in the release profile on every runner.
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      # This repository uses SHA-256 object IDs, which actions/checkout
+      # cannot fetch yet, so check out with plain git.
+      - name: Check out
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}"
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          git -c http.extraheader="AUTHORIZATION: basic ${auth}" \
+            fetch -q --depth=1 origin "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked
+
   release:
     name: Publish release
-    needs: build
+    needs: [build, test]
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write
       id-token: write

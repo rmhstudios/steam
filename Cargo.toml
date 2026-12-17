@@ -24,5 +24,9 @@ strip = true
 panic = "abort"
 opt-level = 3
 
+# Dependencies are optimised (the UI and downloader are slow unoptimised) and
+# carry only line tables: debuggers rarely step into them, and full
+# debuginfo for ~580 crates dominates link time and target-dir size.
 [profile.dev.package."*"]
 opt-level = 2
+debug = "line-tables-only"
