@@ -392,6 +392,12 @@ pub fn launch_spec(
 }
 
 /// Starts a game. `app_id` is exported as `SteamAppId`/`SteamGameId` like Steam does.
+///
+/// Games built on Steamworks call `SteamAPI_RestartAppIfNecessary`, which
+/// starts the official Steam client and relaunches the game through it unless
+/// a `steam_appid.txt` file sits next to the game. That file is Valve's
+/// documented way to run a game outside the Steam client, so it is written
+/// (when missing) before every launch.
 pub fn launch(spec: &LaunchSpec, app_id: u32) -> Result<Child, Error> {
     if !spec.program.is_file() {
         return Err(Error::Invalid(format!(
@@ -399,6 +405,7 @@ pub fn launch(spec: &LaunchSpec, app_id: u32) -> Result<Child, Error> {
             spec.program.display()
         )));
     }
+    write_steam_appid(spec, app_id);
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args)
         .current_dir(&spec.working_dir)
@@ -406,6 +413,27 @@ pub fn launch(spec: &LaunchSpec, app_id: u32) -> Result<Child, Error> {
         .env("SteamGameId", app_id.to_string())
         .env("SteamOverlayGameId", app_id.to_string());
     Ok(cmd.spawn()?)
+}
+
+/// Writes `steam_appid.txt` into the game's working directory and next to its
+/// executable, where the Steamworks library looks for it. Existing files are
+/// left alone; failures are logged, since the game may still start.
+fn write_steam_appid(spec: &LaunchSpec, app_id: u32) {
+    let mut dirs = vec![spec.working_dir.clone()];
+    if let Some(parent) = spec.program.parent()
+        && parent != spec.working_dir
+    {
+        dirs.push(parent.to_owned());
+    }
+    for dir in dirs {
+        let path = dir.join("steam_appid.txt");
+        if path.exists() {
+            continue;
+        }
+        if let Err(e) = std::fs::write(&path, format!("{app_id}\n")) {
+            tracing::warn!("could not write {}: {e}", path.display());
+        }
+    }
 }
 
 /// User-tunable settings persisted as JSON in the config directory.
@@ -419,6 +447,8 @@ pub struct Settings {
     pub last_account: Option<String>,
     pub start_minimized: bool,
     pub ui_scale: f32,
+    /// The interface skin: "steam", "rmh" or "aero".
+    pub skin: String,
     pub show_offline_friends: bool,
     pub download_parallelism: usize,
     pub launch_options: BTreeMap<u32, String>,
@@ -434,6 +464,7 @@ impl Default for Settings {
             last_account: None,
             start_minimized: false,
             ui_scale: 1.0,
+            skin: "steam".into(),
             show_offline_friends: true,
             download_parallelism: 16,
             launch_options: BTreeMap::new(),
@@ -468,6 +499,29 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writes_steam_appid_without_overwriting() {
+        let root = std::env::temp_dir().join(format!("stearmh-appid-{}", std::process::id()));
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(root.join("steam_appid.txt"), "999").unwrap();
+        let spec = LaunchSpec {
+            program: bin.join("game"),
+            args: Vec::new(),
+            working_dir: root.clone(),
+        };
+        write_steam_appid(&spec, 440);
+        assert_eq!(
+            std::fs::read_to_string(root.join("steam_appid.txt")).unwrap(),
+            "999"
+        );
+        assert_eq!(
+            std::fs::read_to_string(bin.join("steam_appid.txt")).unwrap(),
+            "440\n"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     fn sample(lib: &LibraryFolder) -> InstalledApp {
         InstalledApp {

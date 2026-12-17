@@ -21,7 +21,11 @@ pub fn window(app: &mut StearmhApp, ctx: &egui::Context) {
         .collapsible(false)
         .default_width(520.0)
         .show(ctx, |ui| {
-            ui.label(RichText::new("ACCOUNT").size(12.0).color(theme::TEXT_DIM));
+            ui.label(
+                RichText::new("ACCOUNT")
+                    .size(12.0)
+                    .color(theme::p().text_dim),
+            );
             if let Some(s) = &app.session {
                 ui.label(format!(
                     "Signed in as {} ({})",
@@ -37,7 +41,11 @@ pub fn window(app: &mut StearmhApp, ctx: &egui::Context) {
             );
             ui.separator();
 
-            ui.label(RichText::new("STORAGE").size(12.0).color(theme::TEXT_DIM));
+            ui.label(
+                RichText::new("STORAGE")
+                    .size(12.0)
+                    .color(theme::p().text_dim),
+            );
             for lib in &app.library.libraries {
                 ui.label(format!("{}", lib.path.display()));
             }
@@ -65,7 +73,7 @@ pub fn window(app: &mut StearmhApp, ctx: &egui::Context) {
             }
             ui.separator();
 
-            ui.label(RichText::new("STORE").size(12.0).color(theme::TEXT_DIM));
+            ui.label(RichText::new("STORE").size(12.0).color(theme::p().text_dim));
             ui.horizontal(|ui| {
                 ui.label("Country code");
                 ui.add(
@@ -96,12 +104,41 @@ pub fn window(app: &mut StearmhApp, ctx: &egui::Context) {
             });
             ui.separator();
 
-            ui.label(RichText::new("INTERFACE").size(12.0).color(theme::TEXT_DIM));
+            ui.label(
+                RichText::new("INTERFACE")
+                    .size(12.0)
+                    .color(theme::p().text_dim),
+            );
+            ui.horizontal(|ui| {
+                ui.label("Skin");
+                let current = theme::Skin::from_id(&draft.skin);
+                egui::ComboBox::from_id_salt("skin")
+                    .selected_text(current.label())
+                    .show_ui(ui, |ui| {
+                        for skin in theme::Skin::ALL {
+                            ui.selectable_value(
+                                &mut draft.skin,
+                                skin.id().to_owned(),
+                                skin.label(),
+                            )
+                            .on_hover_text(skin.description());
+                        }
+                    });
+                ui.label(
+                    RichText::new(theme::Skin::from_id(&draft.skin).description())
+                        .size(12.0)
+                        .color(theme::p().text_dim),
+                );
+            });
             ui.add(egui::Slider::new(&mut draft.ui_scale, 0.75..=2.0).text("Interface scale"));
             ui.checkbox(&mut draft.show_offline_friends, "Show offline friends");
             ui.separator();
 
-            ui.label(RichText::new("DOWNLOADS").size(12.0).color(theme::TEXT_DIM));
+            ui.label(
+                RichText::new("DOWNLOADS")
+                    .size(12.0)
+                    .color(theme::p().text_dim),
+            );
             ui.add(
                 egui::Slider::new(&mut draft.download_parallelism, 1..=32)
                     .text("Parallel chunk downloads"),
@@ -121,7 +158,15 @@ pub fn window(app: &mut StearmhApp, ctx: &egui::Context) {
         let new = draft.clone();
         let store_changed = new.store_country != app.settings.store_country
             || new.store_language != app.settings.store_language;
-        theme::apply(ctx, new.ui_scale);
+        let skin = theme::Skin::from_id(&new.skin);
+        if skin != theme::skin() {
+            theme::set_skin(ctx, skin, new.ui_scale);
+            // The page styles are baked into the webview; rebuild it.
+            app.web.pane = None;
+            app.web.shown_for = None;
+        } else {
+            theme::apply(ctx, new.ui_scale);
+        }
         app.settings = new.clone();
         app.send(Command::SaveSettings(Box::new(new)));
         if store_changed {

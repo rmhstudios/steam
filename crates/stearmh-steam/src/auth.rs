@@ -354,6 +354,29 @@ pub fn jwt_expiry(token: &str) -> Option<u64> {
     json.get("exp")?.as_u64()
 }
 
+/// Mints a short-lived access token from a refresh token. The Steam website
+/// accepts it in the `steamLoginSecure` cookie, which is how the embedded
+/// store and community pages are signed in.
+pub async fn web_access_token(
+    client: &SteamClient,
+    refresh_token: &str,
+    steam_id: SteamId,
+) -> Result<String, Error> {
+    let resp: pb::CAuthenticationAccessTokenGenerateForAppResponse = client
+        .call(
+            "Authentication.GenerateAccessTokenForApp#1",
+            &pb::CAuthenticationAccessTokenGenerateForAppRequest {
+                refresh_token: Some(refresh_token.to_owned()),
+                steamid: Some(steam_id.0),
+                renewal_type: None,
+            },
+        )
+        .await?;
+    resp.access_token
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| Error::Auth("Steam did not issue a web access token".into()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

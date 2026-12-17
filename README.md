@@ -19,10 +19,14 @@ games that STEArMh downloads, and STEArMh recognises the official client's.
   authenticator code or mobile approval), or by QR code from the Steam mobile
   app. "Remember me" keeps only the refresh token, stored in the OS keychain.
   Your password is RSA-encrypted for Steam and never written to disk.
-- **Store.** The front page (featured carousel, specials, top sellers, new
-  releases and more), search, and app pages with screenshots, details and
-  prices. Free games can be added to your library. Paid purchases finish on the
-  Steam website.
+- **Store.** Like the official client, the Store tab is the real Steam store,
+  shown in an embedded system webview (WebView2, WKWebView or WebKitGTK).
+  Everything the website does works there: infinite-scrolling search, the
+  discovery queue, wishlist, reviews and checkout. STEArMh signs the page in
+  with a short-lived web token from your session. It hides the website's own
+  header, opens `steam://` links in the client, and opens any page outside
+  Valve's domains in your browser. If no webview is available, a native store
+  (front page, search and app pages) is used instead.
 - **Library.** Your owned games with playtime and artwork, a filter, installed
   and not-installed views, and a game page with Play, Install, Update and
   Resume. It also includes Properties (launch options, verify files, browse
@@ -33,27 +37,44 @@ games that STEArMh downloads, and STEArMh recognises the official client's.
 - **Friends & Chat.** Your friends list with presence and in-game status,
   friend requests, adding and removing friends, one-to-one chat with history
   and typing indicators, and your own online status and name.
-- **Community / Profile.** Friend activity and your profile summary.
+- **Community / Profile.** The real Steam Community (activity, Workshop,
+  discussions, guides, market, profiles) in the same embedded webview, with a
+  native fallback for friend activity and your profile summary.
 - **Offline mode** with your installed games.
 
 See [docs/PARITY.md](docs/PARITY.md) for where STEArMh stands against the
 official client, and what is still missing.
 
-## Look and feel
+## Skins
 
-The UI follows the current Steam client and store design (the "v7" store).
-Colours, sizes and weights are taken from Steam's public stylesheets.
+Pick a skin in **Settings → Interface → Skin**. It applies immediately and is
+remembered.
 
-Steam uses **Motiva Sans**, a commercial typeface licensed to Valve, so it
-cannot be redistributed here. STEArMh handles this in two steps:
+| Skin | Look |
+| --- | --- |
+| **Steam** (default) | The current Steam client and store design (the "v7" store). Colours, sizes and weights are taken from Steam's public stylesheets. |
+| **RMH Studios** | After [rmhstudios.com](https://rmhstudios.com): warm paper with a dotted grid, floating white cards with soft shadows, pill buttons and a burnt-orange accent. |
+| **Frutiger Aero** | Windows 7-era glass: a sky backdrop with bubbles and a green hill, translucent panels, glossy buttons and a smoked-glass taskbar. |
 
-1. It bundles **Lato** (SIL Open Font License; see
-   `crates/stearmh-app/assets/fonts/LICENSE-Lato-OFL.txt`), which has very
-   similar proportions.
-2. At start-up a background thread looks for Motiva Sans files already on
-   your machine and uses them if found. It checks a local Steam install,
-   installed system fonts, or a folder named in `STEARMH_FONT_DIR`. Nothing is
-   downloaded.
+The embedded Steam pages follow the skin too: their backgrounds, links,
+buttons and fonts are retinted, while game artwork is left untouched.
+
+### Fonts
+
+Each skin prefers a typeface that cannot be redistributed, and bundles a
+free fallback (all under the SIL Open Font License; see
+`crates/stearmh-app/assets/fonts/`):
+
+| Skin | Preferred, if installed | Bundled fallback |
+| --- | --- | --- |
+| Steam | Motiva Sans | Lato |
+| RMH Studios | PP Neue Montreal | Inter (subset to Latin, Greek and Cyrillic) |
+| Frutiger Aero | Segoe UI (included with Windows) | Selawik, Microsoft's open Segoe UI stand-in |
+
+At start-up a background thread looks for the preferred typefaces among your
+system fonts, or in a folder named by `STEARMH_FONT_DIR`, and uses them if
+found. Nothing is downloaded. The Steam client keeps its own copy of Motiva
+Sans inside an encrypted file, which STEArMh does not unpack.
 
 ## Download
 
@@ -89,9 +110,15 @@ on Windows or macOS.
 cargo build --release
 ```
 
-On Linux no development headers are needed: windowing libraries load at run
-time. The running app needs `libxkbcommon-x11` (X11) or a Wayland compositor,
-plus Vulkan or OpenGL drivers.
+On Linux, the embedded store needs the WebKitGTK headers:
+
+```bash
+sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev
+```
+
+The running app needs `libwebkit2gtk-4.1-0`, `libxkbcommon-x11` and Vulkan or
+OpenGL drivers. WebKitGTK can only be embedded in X11 windows, so STEArMh runs
+through XWayland on Wayland desktops.
 
 The binary is `target/release/stearmh`.
 
@@ -101,7 +128,9 @@ The binary is `target/release/stearmh`.
 | --- | --- |
 | `--offline` | Start without signing in, using installed games only |
 | `STEARMH_RENDERER=glow` | Use OpenGL instead of wgpu (for old GPUs or VMs) |
-| `STEARMH_FONT_DIR=/path` | A folder containing `MotivaSans-*.ttf` |
+| `STEARMH_SKIN=steam\|rmh\|aero` | Use a skin for this run without changing settings |
+| `STEARMH_FONT_DIR=/path` | A folder with Motiva Sans, PP Neue Montreal or Segoe UI font files |
+| `STEARMH_WAYLAND=1` | Linux: use native Wayland. The store and community then use the native pages |
 | `RUST_LOG=stearmh_app=debug,stearmh_steam=debug` | Verbose logging |
 | `HTTPS_PROXY` / `NO_PROXY` | Honoured for all connections |
 

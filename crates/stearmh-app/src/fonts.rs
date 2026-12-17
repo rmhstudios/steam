@@ -1,25 +1,74 @@
-//! UI typefaces.
+//! UI typefaces, one family per skin.
 //!
-//! Steam's client and website are set in Motiva Sans, a commercial typeface
-//! licensed to Valve, so it cannot be redistributed with STEArMh. Instead:
+//! | Skin | Preferred (if installed) | Bundled fallback (SIL OFL) |
+//! | --- | --- | --- |
+//! | Steam | Motiva Sans | Lato |
+//! | RMH Studios | PP Neue Montreal | Inter |
+//! | Frutiger Aero | Segoe UI | Selawik |
 //!
-//! 1. At start-up the UI uses the bundled Lato (SIL Open Font License), which
-//!    has very similar proportions.
-//! 2. A background thread looks for Motiva Sans files that are already on the
-//!    machine: a local Steam install ships them, or the user may have them
-//!    installed as system fonts, or point `STEARMH_FONT_DIR` at a folder. When
-//!    found, they replace Lato on the fly. Nothing is downloaded.
+//! The preferred faces are commercial or system fonts, so they cannot be
+//! redistributed with STEArMh. At start-up the UI uses the bundled font for
+//! the skin, while a background thread looks for licensed copies the user
+//! has installed as system fonts, or in a folder named by
+//! `STEARMH_FONT_DIR`. When one is found it replaces the bundled font on the
+//! fly. Nothing is downloaded. (The Steam client keeps its copy of Motiva
+//! Sans inside an encrypted container, which STEArMh deliberately does not
+//! unpack.)
 //!
 //! Each weight is its own egui font family; use [`font`] or [`RichWeight`].
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily, FontId, RichText};
+
+use crate::theme::Skin;
 
 const LATO_REGULAR: &[u8] = include_bytes!("../assets/fonts/Lato-Regular.ttf");
 const LATO_BOLD: &[u8] = include_bytes!("../assets/fonts/Lato-Bold.ttf");
 const LATO_LIGHT: &[u8] = include_bytes!("../assets/fonts/Lato-Light.ttf");
+// Inter, subset to Latin, Greek and Cyrillic.
+const INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
+const INTER_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
+const SELAWIK_REGULAR: &[u8] = include_bytes!("../assets/fonts/Selawik-Regular.ttf");
+const SELAWIK_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Selawik-Semibold.ttf");
+const SELAWIK_BOLD: &[u8] = include_bytes!("../assets/fonts/Selawik-Bold.ttf");
+const SELAWIK_SEMILIGHT: &[u8] = include_bytes!("../assets/fonts/Selawik-Semilight.ttf");
+
+/// A typeface a skin prefers when the user has it installed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Face {
+    Motiva,
+    NeueMontreal,
+    Segoe,
+}
+
+impl Face {
+    const ALL: [Face; 3] = [Face::Motiva, Face::NeueMontreal, Face::Segoe];
+
+    fn for_skin(skin: Skin) -> Self {
+        match skin {
+            Skin::Steam => Face::Motiva,
+            Skin::Rmh => Face::NeueMontreal,
+            Skin::Aero => Face::Segoe,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Face::Motiva => "Motiva Sans",
+            Face::NeueMontreal => "PP Neue Montreal",
+            Face::Segoe => "Segoe UI",
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Locally installed faces found by the background scan.
+static LOCAL: Mutex<Vec<(Face, FontSet)>> = Mutex::new(Vec::new());
 
 /// Font weights used by the Steam UI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,34 +129,60 @@ impl RichWeight for RichText {
 }
 
 /// One file per weight.
+#[derive(Clone)]
 struct FontSet {
-    name: &'static str,
-    light: FontData,
-    regular: FontData,
-    medium: FontData,
-    bold: FontData,
+    light: Arc<FontData>,
+    regular: Arc<FontData>,
+    medium: Arc<FontData>,
+    bold: Arc<FontData>,
 }
 
 impl FontSet {
-    fn bundled() -> Self {
-        // Lato's x-height is a little smaller than Motiva Sans', so it is
-        // nudged up to occupy the same space at the same pixel size.
-        let tweak = |d: FontData| {
-            d.tweak(egui::FontTweak {
-                scale: 1.04,
+    fn from_static(
+        light: &'static [u8],
+        regular: &'static [u8],
+        medium: &'static [u8],
+        bold: &'static [u8],
+        scale: f32,
+    ) -> Self {
+        let load = |bytes: &'static [u8]| {
+            Arc::new(FontData::from_static(bytes).tweak(egui::FontTweak {
+                scale,
                 ..Default::default()
-            })
+            }))
         };
         Self {
-            name: "Lato",
-            light: tweak(FontData::from_static(LATO_LIGHT)),
-            regular: tweak(FontData::from_static(LATO_REGULAR)),
-            medium: tweak(FontData::from_static(LATO_BOLD)),
-            bold: tweak(FontData::from_static(LATO_BOLD)),
+            light: load(light),
+            regular: load(regular),
+            medium: load(medium),
+            bold: load(bold),
         }
     }
 
-    fn get(&self, w: Weight) -> &FontData {
+    /// The font bundled for `skin`.
+    fn bundled(skin: Skin) -> Self {
+        match skin {
+            // Lato's x-height is a little smaller than Motiva Sans', so it is
+            // nudged up to occupy the same space at the same pixel size.
+            Skin::Steam => Self::from_static(LATO_LIGHT, LATO_REGULAR, LATO_BOLD, LATO_BOLD, 1.04),
+            Skin::Rmh => Self::from_static(
+                INTER_REGULAR,
+                INTER_REGULAR,
+                INTER_SEMIBOLD,
+                INTER_SEMIBOLD,
+                1.0,
+            ),
+            Skin::Aero => Self::from_static(
+                SELAWIK_SEMILIGHT,
+                SELAWIK_REGULAR,
+                SELAWIK_SEMIBOLD,
+                SELAWIK_BOLD,
+                1.0,
+            ),
+        }
+    }
+
+    fn get(&self, w: Weight) -> &Arc<FontData> {
         match w {
             Weight::Light => &self.light,
             Weight::Regular => &self.regular,
@@ -118,17 +193,20 @@ impl FontSet {
 
     fn definitions(&self) -> FontDefinitions {
         let mut defs = FontDefinitions::default();
-        // egui's built-in proportional fonts stay behind ours as fallbacks
-        // for symbols and emoji.
-        let fallbacks = defs
-            .families
-            .get(&FontFamily::Proportional)
-            .cloned()
-            .unwrap_or_default();
+        // Lato, then egui's built-in fonts, stay behind ours as fallbacks for
+        // scripts and symbols the skin's font lacks.
+        let mut fallbacks = vec!["lato".to_owned()];
+        fallbacks.extend(
+            defs.families
+                .get(&FontFamily::Proportional)
+                .cloned()
+                .unwrap_or_default(),
+        );
+        defs.font_data
+            .insert("lato".into(), Arc::new(FontData::from_static(LATO_REGULAR)));
         for w in Weight::ALL {
             let key = format!("ui-{}", w.key());
-            defs.font_data
-                .insert(key.clone(), Arc::new(self.get(w).clone()));
+            defs.font_data.insert(key.clone(), self.get(w).clone());
             let mut chain = vec![key];
             chain.extend(fallbacks.iter().cloned());
             defs.families.insert(w.family(), chain);
@@ -137,33 +215,51 @@ impl FontSet {
     }
 }
 
-/// Installs the bundled fonts now and starts looking for Motiva Sans.
-pub fn install(ctx: &egui::Context) {
-    ctx.set_fonts(FontSet::bundled().definitions());
+/// Sets the fonts for `skin`: a locally installed preferred face if the scan
+/// found one, otherwise the bundled font.
+pub fn apply(ctx: &egui::Context, skin: Skin) {
+    let face = Face::for_skin(skin);
+    let local = LOCAL
+        .lock()
+        .ok()
+        .and_then(|l| l.iter().find(|(f, _)| *f == face).map(|(_, s)| s.clone()));
+    let set = local.unwrap_or_else(|| FontSet::bundled(skin));
+    ctx.set_fonts(set.definitions());
+}
+
+/// Installs the skin's bundled fonts now and starts looking for installed
+/// copies of the preferred faces.
+pub fn install(ctx: &egui::Context, skin: Skin) {
+    apply(ctx, skin);
     let ctx = ctx.clone();
     let spawned = std::thread::Builder::new()
         .name("font-scan".into())
         .spawn(move || {
-            if let Some(set) = find_motiva() {
-                tracing::info!("using {} from the local Steam install", set.name);
-                ctx.set_fonts(set.definitions());
-                ctx.request_repaint();
-            } else {
-                tracing::info!("Motiva Sans not found locally; using bundled Lato");
+            let found = find_local();
+            if found.is_empty() {
+                tracing::info!("no preferred skin fonts installed; using bundled fonts");
+                return;
             }
+            for (face, _) in &found {
+                tracing::info!("using locally installed {}", face.name());
+            }
+            if let Ok(mut local) = LOCAL.lock() {
+                *local = found;
+            }
+            apply(&ctx, crate::theme::skin());
+            ctx.request_repaint();
         });
     if let Err(e) = spawned {
         tracing::warn!("could not start font scan: {e}");
     }
 }
 
-/// Folders that may hold Motiva Sans.
+/// Folders that may hold the preferred faces.
 fn search_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(dir) = std::env::var_os("STEARMH_FONT_DIR") {
         roots.push(PathBuf::from(dir));
     }
-    roots.extend(stearmh_library::steam_install_candidates());
     if let Some(base) = directories::BaseDirs::new() {
         let home = base.home_dir();
         if cfg!(target_os = "macos") {
@@ -206,32 +302,43 @@ const MAX_DEPTH: usize = 7;
 const MAX_ENTRIES: usize = 60_000;
 const MAX_FONT_BYTES: u64 = 16 * 1024 * 1024;
 
-fn find_motiva() -> Option<FontSet> {
-    let mut found: [Option<PathBuf>; 4] = Default::default();
+type Found = [[Option<PathBuf>; 4]; 3];
+
+fn find_local() -> Vec<(Face, FontSet)> {
+    let mut found: Found = Default::default();
     let mut budget = MAX_ENTRIES;
     for root in search_roots() {
         if root.is_dir() {
             walk(&root, 0, &mut budget, &mut found);
         }
-        if found[1].is_some() && found[3].is_some() {
-            break;
-        }
     }
-    let load = |p: &Option<PathBuf>| p.as_deref().and_then(load_font);
-    let regular = load(&found[1])?;
-    let bold = load(&found[3]).unwrap_or_else(|| regular.clone());
-    let medium = load(&found[2]).unwrap_or_else(|| bold.clone());
-    let light = load(&found[0]).unwrap_or_else(|| regular.clone());
-    Some(FontSet {
-        name: "Motiva Sans",
-        light,
-        regular,
-        medium,
-        bold,
-    })
+    let load = |p: &Option<PathBuf>| p.as_deref().and_then(load_font).map(Arc::new);
+    Face::ALL
+        .into_iter()
+        .filter_map(|face| {
+            let paths = &found[face.index()];
+            let regular = load(&paths[1])?;
+            let bold = load(&paths[3]);
+            let medium = load(&paths[2]).or_else(|| bold.clone());
+            let bold = bold
+                .or_else(|| medium.clone())
+                .unwrap_or_else(|| regular.clone());
+            let medium = medium.unwrap_or_else(|| bold.clone());
+            let light = load(&paths[0]).unwrap_or_else(|| regular.clone());
+            Some((
+                face,
+                FontSet {
+                    light,
+                    regular,
+                    medium,
+                    bold,
+                },
+            ))
+        })
+        .collect()
 }
 
-fn walk(dir: &Path, depth: usize, budget: &mut usize, found: &mut [Option<PathBuf>; 4]) {
+fn walk(dir: &Path, depth: usize, budget: &mut usize, found: &mut Found) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -249,9 +356,10 @@ fn walk(dir: &Path, depth: usize, budget: &mut usize, found: &mut [Option<PathBu
                 walk(&entry.path(), depth + 1, budget, found);
             }
         } else if ft.is_file()
-            && let Some(w) = classify(&name)
+            && let Some((face, w)) = classify(&name)
         {
-            let slot = &mut found[Weight::ALL.iter().position(|x| *x == w).unwrap_or(1)];
+            let slot =
+                &mut found[face.index()][Weight::ALL.iter().position(|x| *x == w).unwrap_or(1)];
             if slot.is_none() {
                 *slot = Some(entry.path());
             }
@@ -259,26 +367,47 @@ fn walk(dir: &Path, depth: usize, budget: &mut usize, found: &mut [Option<PathBu
     }
 }
 
-/// Maps a Motiva Sans file name to the weight it holds.
-fn classify(lower_name: &str) -> Option<Weight> {
+/// Maps a font file name to the preferred face and weight it holds.
+fn classify(lower_name: &str) -> Option<(Face, Weight)> {
     let stem = lower_name
         .strip_suffix(".ttf")
         .or_else(|| lower_name.strip_suffix(".otf"))?;
-    let rest = stem
-        .strip_prefix("motivasans")
-        .or_else(|| stem.strip_prefix("motiva_sans"))
-        .or_else(|| stem.strip_prefix("motiva sans"))?;
-    let rest = rest.trim_start_matches(['-', '_', ' ']);
-    if rest.contains("italic") || rest.contains("oblique") {
+    if stem.contains("italic") || stem.contains("oblique") {
         return None;
     }
-    match rest {
-        "" | "regular" | "book" => Some(Weight::Regular),
-        "light" => Some(Weight::Light),
-        "medium" => Some(Weight::Medium),
-        "bold" => Some(Weight::Bold),
+    // Windows names Segoe UI's files by abbreviation.
+    let segoe = match stem {
+        "segoeui" => Some(Weight::Regular),
+        "segoeuil" => Some(Weight::Light),
+        "seguisb" => Some(Weight::Medium),
+        "segoeuib" => Some(Weight::Bold),
         _ => None,
+    };
+    if let Some(w) = segoe {
+        return Some((Face::Segoe, w));
     }
+    let (face, rest) = [
+        ("motivasans", Face::Motiva),
+        ("motiva_sans", Face::Motiva),
+        ("motiva sans", Face::Motiva),
+        ("ppneuemontreal", Face::NeueMontreal),
+        ("pp neue montreal", Face::NeueMontreal),
+        ("pp-neue-montreal", Face::NeueMontreal),
+        ("neuemontreal", Face::NeueMontreal),
+        ("segoe ui", Face::Segoe),
+        ("segoeui", Face::Segoe),
+    ]
+    .into_iter()
+    .find_map(|(prefix, face)| stem.strip_prefix(prefix).map(|rest| (face, rest)))?;
+    let rest = rest.trim_start_matches(['-', '_', ' ']);
+    let weight = match rest {
+        "" | "regular" | "book" => Weight::Regular,
+        "light" => Weight::Light,
+        "medium" | "semibold" => Weight::Medium,
+        "bold" => Weight::Bold,
+        _ => return None,
+    };
+    Some((face, weight))
 }
 
 /// Reads a font file and checks that it parses and covers Latin text, so a
@@ -303,24 +432,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classifies_motiva_files() {
-        assert_eq!(classify("motivasans-regular.ttf"), Some(Weight::Regular));
-        assert_eq!(classify("motivasans-bold.ttf"), Some(Weight::Bold));
-        assert_eq!(classify("motivasans-medium.otf"), Some(Weight::Medium));
-        assert_eq!(classify("motivasanslight.ttf"), Some(Weight::Light));
+    fn classifies_font_files() {
+        let m = |w| Some((Face::Motiva, w));
+        assert_eq!(classify("motivasans-regular.ttf"), m(Weight::Regular));
+        assert_eq!(classify("motivasans-bold.ttf"), m(Weight::Bold));
+        assert_eq!(classify("motivasans-medium.otf"), m(Weight::Medium));
+        assert_eq!(classify("motivasanslight.ttf"), m(Weight::Light));
         assert_eq!(classify("motivasans-bolditalic.ttf"), None);
         assert_eq!(classify("lato-regular.ttf"), None);
         assert_eq!(classify("motivasans-regular.woff"), None);
+        assert_eq!(
+            classify("segoeui.ttf"),
+            Some((Face::Segoe, Weight::Regular))
+        );
+        assert_eq!(classify("seguisb.ttf"), Some((Face::Segoe, Weight::Medium)));
+        assert_eq!(classify("segoeuiz.ttf"), None);
+        assert_eq!(
+            classify("ppneuemontreal-medium.otf"),
+            Some((Face::NeueMontreal, Weight::Medium))
+        );
     }
 
     #[test]
     fn bundled_fonts_parse() {
-        for bytes in [LATO_REGULAR, LATO_BOLD, LATO_LIGHT] {
+        for bytes in [
+            LATO_REGULAR,
+            LATO_BOLD,
+            LATO_LIGHT,
+            INTER_REGULAR,
+            INTER_SEMIBOLD,
+            SELAWIK_REGULAR,
+            SELAWIK_SEMIBOLD,
+            SELAWIK_BOLD,
+            SELAWIK_SEMILIGHT,
+        ] {
             assert!(skrifa::FontRef::from_index(bytes, 0).is_ok());
         }
-        let defs = FontSet::bundled().definitions();
-        for w in Weight::ALL {
-            assert!(defs.families[&w.family()][0].starts_with("ui-"));
+        for skin in Skin::ALL {
+            let defs = FontSet::bundled(skin).definitions();
+            for w in Weight::ALL {
+                assert!(defs.families[&w.family()][0].starts_with("ui-"));
+            }
         }
     }
 }

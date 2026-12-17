@@ -20,14 +20,15 @@ is not started.
 
 | Feature | Status | Notes |
 | --- | --- | --- |
-| Front page sections, search, app pages | Done | |
+| Front page, infinite-scroll search, app pages | Done | Embedded Steam store, as in the official client; native fallback |
 | Add free games | Done | |
-| Purchasing, cart, wallet, gifting | Partial | Opens the Steam website for checkout |
-| Wishlist, follow, ignore | Planned | |
-| Discovery queue, recommendations | Planned | |
-| Reviews (read and write) | Planned | Summary count only |
-| DLC and bundle pages | Planned | |
-| Points Shop, Labs, News | Partial | Links open the website |
+| Purchasing, cart, wallet, gifting | Done | Embedded checkout, signed in with a web token |
+| Wishlist, follow, ignore | Done | Embedded store |
+| Discovery queue, recommendations | Done | Embedded store |
+| Reviews (read and write) | Done | Embedded store |
+| DLC and bundle pages | Done | Embedded store |
+| Points Shop, Labs, News | Done | Embedded store |
+| `steam://` links from web pages | Partial | install, run, store and openurl links; others show a notice |
 
 ## Library
 
@@ -43,7 +44,7 @@ is not started.
 | Download scheduling, bandwidth limit | Planned | |
 | Steam Cloud saves | Planned | |
 | Achievements and stats UI | Partial | Count shown on the store page |
-| Workshop subscriptions | Planned | |
+| Workshop browsing and subscribing | Partial | Embedded Workshop pages; subscribed items are not downloaded yet |
 | Non-Steam games | Planned | |
 | Screenshots manager | Planned | |
 | Move install folder | Planned | |
@@ -57,7 +58,8 @@ is not started.
 | One-to-one chat, history, typing indicator | Done | |
 | Group chats and chat rooms | Planned | |
 | Voice chat | Planned | |
-| Profile editing, badges, inventory, trading, market | Planned | Profile summary view only |
+| Profiles, badges, inventory, trading, market, discussions, guides | Done | Embedded Steam Community |
+| Profile editing | Done | Embedded Steam Community |
 | Notifications centre | Planned | |
 | Broadcasts | Planned | |
 
@@ -66,7 +68,7 @@ is not started.
 | Feature | Status | Notes |
 | --- | --- | --- |
 | Steam overlay | Planned | Needs injection into game processes; may stay out of scope |
-| Steamworks API for games (`steamclient` IPC) | Planned | Games that need a running Steam client will not start yet |
+| Steamworks API for games (`steamclient` service) | Planned | STEArMh writes `steam_appid.txt` so games no longer relaunch through the official client. Games that need a running Steam client (achievements, multiplayer, Steam DRM) still need this service before they run standalone |
 | Big Picture mode | Planned | |
 | Remote Play / Remote Play Together | Planned | |
 | Steam Input | Planned | |
@@ -77,6 +79,7 @@ is not started.
 | Item | Status | Notes |
 | --- | --- | --- |
 | Colours, sizes and weights from Steam's stylesheets | Done | Taken from the live v7 store CSS |
-| Motiva Sans typeface | Partial | Used if present on the machine; otherwise bundled OFL Lato |
+| Motiva Sans typeface | Partial | Used if a licensed copy is installed; otherwise bundled OFL Lato. Steam's own copy is encrypted and is not unpacked |
+| Skins (beyond the official client) | Done | Steam, RMH Studios and Frutiger Aero, switchable live; web pages retinted to match |
 | Steam iconography | Planned | Text labels for now; Valve's icons are not redistributable |
 | Localization | Planned | English UI; store content follows the settings language |

@@ -33,3 +33,12 @@ stearmh-steam = { version = "0.1.0", path = "../stearmh-steam" }
 stearmh-vdf = { version = "0.1.0", path = "../stearmh-vdf" }
 skrifa = { version = "0.49", default-features = false, features = ["std"] }
 directories = "6.0.0"
+wry = "0.58"
+cookie = "0.18"
+url = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# WebKitGTK needs GTK initialised and its loop pumped; the webview is an X11
+# child window, so the event loop is pinned to X11 (XWayland on Wayland).
+gtk = "0.19"
+winit = { version = "0.30", default-features = false, features = ["x11"] }

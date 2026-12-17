@@ -149,6 +149,28 @@ pub struct StearmhApp {
     pub settings_open: bool,
     pub about_open: bool,
     pub settings_draft: Option<Settings>,
+    pub web: WebState,
+}
+
+/// The embedded Steam web pages (see [`crate::webview`]).
+#[derive(Default)]
+pub struct WebState {
+    /// Whether the platform can host a webview at all.
+    pub supported: bool,
+    pub pane: Option<crate::webview::WebPane>,
+    /// Set when creating the pane failed; the native pages are used instead.
+    pub failed: bool,
+    /// The location the pane was last pointed at.
+    pub shown_for: Option<Location>,
+    /// The web session (SteamID, access token), applied to every new pane.
+    pub session: Option<(u64, String)>,
+}
+
+impl WebState {
+    /// Whether the embedded pages are in use (otherwise native fallbacks).
+    pub fn active(&self) -> bool {
+        self.supported && !self.failed
+    }
 }
 
 impl StearmhApp {
@@ -166,7 +188,12 @@ impl StearmhApp {
             }
         });
         let settings = Settings::load(&dirs);
-        crate::fonts::install(&cc.egui_ctx);
+        // `STEARMH_SKIN` picks a skin for this run without changing settings.
+        let skin = theme::Skin::from_id(
+            &std::env::var("STEARMH_SKIN").unwrap_or_else(|_| settings.skin.clone()),
+        );
+        theme::select(skin);
+        crate::fonts::install(&cc.egui_ctx, skin);
         theme::apply(&cc.egui_ctx, settings.ui_scale);
         egui_extras::install_image_loaders(&cc.egui_ctx);
         cc.egui_ctx
@@ -223,6 +250,10 @@ impl StearmhApp {
             settings_open: false,
             about_open: false,
             settings_draft: None,
+            web: WebState {
+                supported: crate::webview::init_platform(),
+                ..Default::default()
+            },
         }
     }
 
@@ -313,6 +344,9 @@ impl StearmhApp {
                     }
                 }
                 Update::LoggedIn { steam_id, account } => {
+                    if self.web.active() {
+                        self.send(Command::WebSession);
+                    }
                     self.login.password.clear();
                     self.login.code.clear();
                     self.login.stage = LoginStage::Idle;
@@ -344,7 +378,20 @@ impl StearmhApp {
                         self.toast(reason, true);
                     }
                 }
+                Update::WebSession {
+                    steam_id,
+                    access_token,
+                } => {
+                    if let Some(pane) = &self.web.pane {
+                        pane.sign_in(steam_id.0, &access_token);
+                    }
+                    self.web.session = Some((steam_id.0, access_token));
+                }
                 Update::LoggedOut => {
+                    self.web.session = None;
+                    if let Some(pane) = &self.web.pane {
+                        pane.sign_out();
+                    }
                     self.session = None;
                     self.offline = None;
                     self.library.owned.clear();
@@ -473,13 +520,13 @@ impl StearmhApp {
     }
 
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::top("menu")
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::TITLE_BAR)
-                    .inner_margin(Margin::symmetric(8, 4)),
-            )
-            .show(ui, |ui| {
+        theme::bar(
+            ui,
+            egui::Panel::top("menu"),
+            theme::p().menu_bar,
+            Margin::symmetric(8, 4),
+            false,
+            |ui| {
                 egui::MenuBar::new().ui(ui, |ui| {
                     ui.menu_button("STEArMh", |ui| {
                         if ui.button("Settings").clicked() {
@@ -561,8 +608,10 @@ impl StearmhApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if let Some(s) = &self.session {
                             let color = match s.state {
-                                EPersonaState::Offline | EPersonaState::Invisible => theme::OFFLINE,
-                                _ => theme::ONLINE,
+                                EPersonaState::Offline | EPersonaState::Invisible => {
+                                    theme::p().offline
+                                }
+                                _ => theme::p().online,
                             };
                             let avatar = self
                                 .friends
@@ -579,88 +628,74 @@ impl StearmhApp {
                             }
                         }
                         if let Some(reason) = &self.offline {
-                            ui.label(RichText::new("OFFLINE").color(theme::ERROR))
+                            ui.label(RichText::new("OFFLINE").color(theme::p().error))
                                 .on_hover_text(reason);
                         }
                     });
                 });
-            });
+            },
+        );
     }
 
     fn nav_bar(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::top("nav")
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::TITLE_BAR)
-                    .inner_margin(Margin {
-                        left: 12,
-                        right: 12,
-                        top: 4,
-                        bottom: 8,
-                    }),
-            )
-            .show(ui, |ui| {
+        let pal = theme::p();
+        theme::bar(
+            ui,
+            egui::Panel::top("nav"),
+            pal.nav_bar,
+            Margin {
+                left: 12,
+                right: 12,
+                top: 4,
+                bottom: if pal.nav_style == theme::NavStyle::Text {
+                    8
+                } else {
+                    6
+                },
+            },
+            false,
+            |ui| {
                 ui.horizontal(|ui| {
-                    let back =
-                        ui.add_enabled(!self.back.is_empty(), egui::Button::new("<").frame(false));
-                    if back.clicked()
-                        && let Some(prev) = self.back.pop()
-                    {
-                        self.forward
-                            .push(std::mem::replace(&mut self.location, prev));
+                    // On a Steam web page the arrows drive its history, as in
+                    // the official client.
+                    let on_web = self.web.pane.as_ref().is_some_and(|p| p.is_visible());
+                    let back = ui.add_enabled(
+                        on_web || !self.back.is_empty(),
+                        egui::Button::new("<").frame(false),
+                    );
+                    if back.clicked() {
+                        if let (true, Some(pane)) = (on_web, &self.web.pane) {
+                            pane.back();
+                        } else if let Some(prev) = self.back.pop() {
+                            self.forward
+                                .push(std::mem::replace(&mut self.location, prev));
+                        }
                     }
                     let fwd = ui.add_enabled(
-                        !self.forward.is_empty(),
+                        on_web || !self.forward.is_empty(),
                         egui::Button::new(">").frame(false),
                     );
-                    if fwd.clicked()
-                        && let Some(next) = self.forward.pop()
-                    {
-                        self.back.push(std::mem::replace(&mut self.location, next));
+                    if fwd.clicked() {
+                        if let (true, Some(pane)) = (on_web, &self.web.pane) {
+                            pane.forward();
+                        } else if let Some(next) = self.forward.pop() {
+                            self.back.push(std::mem::replace(&mut self.location, next));
+                        }
                     }
                     ui.add_space(16.0);
                     let profile_label = self
                         .session
                         .as_ref()
-                        .map(|s| s.persona_name.to_uppercase())
-                        .unwrap_or_else(|| "PROFILE".into());
+                        .map(|s| s.persona_name.clone())
+                        .unwrap_or_else(|| "Profile".into());
                     for (label, tab) in [
-                        ("STORE".to_owned(), Tab::Store),
-                        ("LIBRARY".to_owned(), Tab::Library),
-                        ("COMMUNITY".to_owned(), Tab::Community),
+                        ("Store".to_owned(), Tab::Store),
+                        ("Library".to_owned(), Tab::Library),
+                        ("Community".to_owned(), Tab::Community),
                         (profile_label, Tab::Profile),
                     ] {
                         let active = self.location.tab == tab;
-                        let font = crate::fonts::font(18.0, crate::fonts::Weight::Medium);
-                        let width = ui
-                            .painter()
-                            .layout_no_wrap(label.clone(), font.clone(), theme::NAV_TEXT)
-                            .size()
-                            .x
-                            + 0.6 * label.chars().count() as f32;
-                        let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(width, 26.0), egui::Sense::click());
-                        let color = if active {
-                            theme::ACCENT
-                        } else if resp.hovered() {
-                            theme::TEXT_BRIGHT
-                        } else {
-                            theme::NAV_TEXT
-                        };
-                        let mut job = egui::text::LayoutJob::default();
-                        job.append(
-                            &label,
-                            0.0,
-                            egui::TextFormat {
-                                font_id: font,
-                                color,
-                                extra_letter_spacing: 0.6,
-                                ..Default::default()
-                            },
-                        );
-                        let galley = ui.painter().layout_job(job);
-                        let pos = egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0);
-                        ui.painter().galley(pos, galley, color);
+                        let resp = nav_tab(ui, &label, active);
                         if resp.hovered() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
@@ -673,24 +708,29 @@ impl StearmhApp {
                                 self.go_tab(tab);
                             }
                         }
-                        ui.add_space(14.0);
+                        ui.add_space(if pal.nav_style == theme::NavStyle::Text {
+                            14.0
+                        } else {
+                            4.0
+                        });
                     }
                 });
-            });
+            },
+        );
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::bottom("status")
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::TITLE_BAR)
-                    .stroke(egui::Stroke::new(1.0, Color32::from_rgb(0x23, 0x28, 0x31)))
-                    .inner_margin(Margin::symmetric(12, 7)),
-            )
-            .show(ui, |ui| {
+        let text_color = theme::p().status_bar.text;
+        theme::bar(
+            ui,
+            egui::Panel::bottom("status"),
+            theme::p().status_bar,
+            Margin::symmetric(12, 7),
+            true,
+            |ui| {
                 ui.horizontal(|ui| {
                     let flat = |text: String| {
-                        egui::Button::new(RichText::new(text).size(13.0).color(theme::NAV_TEXT))
+                        egui::Button::new(RichText::new(text).size(13.0).color(text_color))
                             .frame(false)
                     };
                     if ui
@@ -725,7 +765,162 @@ impl StearmhApp {
                         }
                     });
                 });
+            },
+        );
+    }
+
+    /// The Steam web page for the current location.
+    fn web_url(&self) -> String {
+        match (&self.location.tab, &self.location.store) {
+            (Tab::Store, StorePage::App(id)) => format!("https://store.steampowered.com/app/{id}/"),
+            (Tab::Store, StorePage::Search(term)) => format!(
+                "https://store.steampowered.com/search/?term={}",
+                url::form_urlencoded::byte_serialize(term.as_bytes()).collect::<String>()
+            ),
+            (Tab::Community, _) => "https://steamcommunity.com/".into(),
+            (Tab::Profile, _) => match &self.session {
+                Some(s) => format!("https://steamcommunity.com/profiles/{}/", s.steam_id.0),
+                None => "https://steamcommunity.com/".into(),
+            },
+            _ => "https://store.steampowered.com/".into(),
+        }
+    }
+
+    /// Shows the embedded Steam page for the current tab. Returns false when
+    /// the webview cannot be used, so the native page is drawn instead.
+    fn web_page(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) -> bool {
+        if self.web.pane.is_none() {
+            let dir = self.dirs.data.join("webview");
+            match crate::webview::WebPane::new(frame, &self.web_url(), &dir, theme::skin()) {
+                Ok(pane) => {
+                    if let Some((id, token)) = &self.web.session {
+                        pane.sign_in(*id, token);
+                    }
+                    self.web.pane = Some(pane);
+                    self.web.shown_for = Some(self.location.clone());
+                }
+                Err(e) => {
+                    tracing::warn!("embedded browser unavailable, using built-in pages: {e}");
+                    self.web.failed = true;
+                    return false;
+                }
+            }
+        }
+        if self.web.shown_for.as_ref() != Some(&self.location) {
+            let url = self.web_url();
+            if let Some(pane) = &mut self.web.pane {
+                pane.navigate(&url);
+            }
+            self.web.shown_for = Some(self.location.clone());
+        }
+        // egui menus and dialogs are drawn under the native webview, so it
+        // steps aside while one is open.
+        let overlay = ui.ctx().any_popup_open()
+            || self.settings_open
+            || self.about_open
+            || self.library.properties_for.is_some()
+            || self.library.confirm_uninstall.is_some();
+        let ppp = ui.ctx().pixels_per_point();
+        let pane = self.web.pane.as_mut().expect("pane created above");
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(theme::p().store_bg))
+            .show(ui, |ui| {
+                // Skins with a backdrop frame the page with a margin.
+                let rect = ui.max_rect().shrink(f32::from(theme::p().side_inset));
+                if overlay {
+                    pane.hide();
+                } else {
+                    pane.show_at(rect, ppp);
+                }
             });
+        if cfg!(target_os = "linux") {
+            // WebKitGTK only paints and handles input while GTK runs.
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        }
+        true
+    }
+
+    /// Handles links and requests raised by the embedded pages.
+    fn web_events(&mut self, ctx: &egui::Context) {
+        let events = self.web.pane.as_ref().map(|p| p.poll()).unwrap_or_default();
+        for event in events {
+            match event {
+                crate::webview::WebEvent::External(url) => {
+                    if !url.is_empty() {
+                        ctx.open_url(egui::OpenUrl::new_tab(url));
+                    }
+                }
+                crate::webview::WebEvent::SteamLink(link) => self.steam_link(ctx, &link),
+            }
+        }
+    }
+
+    /// Acts on a `steam://` link the way the official client does.
+    fn steam_link(&mut self, ctx: &egui::Context, link: &str) {
+        let rest = link.trim_start_matches("steam://");
+        let (command, arg) = rest.split_once('/').unwrap_or((rest, ""));
+        let id = || {
+            arg.split(['/', '?'])
+                .next()
+                .and_then(|x| x.parse::<u32>().ok())
+        };
+        match command.to_ascii_lowercase().as_str() {
+            "openurl" | "openurl_external" => {
+                if crate::webview::is_allowed(arg) {
+                    let tab = if arg.contains("steamcommunity.com") {
+                        Tab::Community
+                    } else {
+                        Tab::Store
+                    };
+                    self.go_tab(tab);
+                    self.web.shown_for = Some(self.location.clone());
+                    if let Some(pane) = &mut self.web.pane {
+                        pane.navigate(arg);
+                    }
+                } else if arg.starts_with("https://") {
+                    ctx.open_url(egui::OpenUrl::new_tab(arg));
+                }
+            }
+            "install" => {
+                if let Some(app_id) = id() {
+                    self.open_library_game(app_id);
+                    if !self.library.installed.contains_key(&app_id) {
+                        self.send(Command::Install {
+                            app_id,
+                            library: None,
+                        });
+                    }
+                }
+            }
+            "run" | "rungameid" | "launch" => {
+                if let Some(app_id) = id() {
+                    if self.library.installed.contains_key(&app_id) {
+                        self.send(Command::Launch(app_id));
+                    } else {
+                        self.open_library_game(app_id);
+                    }
+                }
+            }
+            "store" | "advertise" => {
+                if let Some(app_id) = id() {
+                    self.open_store_app(app_id);
+                }
+            }
+            "nav" if arg.starts_with("games/details/") => {
+                if let Ok(app_id) = arg.trim_start_matches("games/details/").parse::<u32>() {
+                    self.open_library_game(app_id);
+                }
+            }
+            "url" if arg.starts_with("StoreAppPage/") => {
+                if let Ok(app_id) = arg.trim_start_matches("StoreAppPage/").parse::<u32>() {
+                    self.open_store_app(app_id);
+                }
+            }
+            _ => self.toast(
+                format!("This Steam link isn't supported yet: {link}"),
+                false,
+            ),
+        }
     }
 
     fn toasts(&mut self, ctx: &egui::Context) {
@@ -739,19 +934,119 @@ impl StearmhApp {
             .show(ctx, |ui| {
                 for t in &self.toasts {
                     let fill = if t.error {
-                        Color32::from_rgb(0x5a, 0x22, 0x22)
+                        theme::p().toast_error
                     } else {
-                        Color32::from_rgb(0x23, 0x3c, 0x51)
+                        theme::p().toast
                     };
                     theme::card_frame(fill).show(ui, |ui| {
                         ui.set_max_width(360.0);
-                        ui.label(RichText::new(&t.text).color(theme::TEXT_BRIGHT));
+                        ui.label(RichText::new(&t.text).color(theme::p().text_bright));
                     });
                     ui.add_space(6.0);
                 }
             });
         ctx.request_repaint_after(Duration::from_millis(500));
     }
+}
+
+/// One main navigation tab, drawn in the skin's style.
+fn nav_tab(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    use crate::fonts::{Weight, font};
+    let pal = theme::p();
+    let (label, font_id, spacing, pad, height) = match pal.nav_style {
+        // Steam: 18px uppercase text, spaced, no background.
+        theme::NavStyle::Text => (
+            label.to_uppercase(),
+            font(18.0, Weight::Medium),
+            0.6,
+            0.0,
+            26.0,
+        ),
+        theme::NavStyle::Pills | theme::NavStyle::Glass => (
+            label.to_owned(),
+            font(15.0, Weight::Medium),
+            0.0,
+            14.0,
+            30.0,
+        ),
+    };
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        &label,
+        0.0,
+        egui::TextFormat {
+            font_id,
+            color: pal.nav_text,
+            extra_letter_spacing: spacing,
+            ..Default::default()
+        },
+    );
+    let galley = ui.painter().layout_job(job);
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(galley.size().x + pad * 2.0, height),
+        egui::Sense::click(),
+    );
+    let hovered = resp.hovered();
+    let painter = ui.painter();
+    let color = match pal.nav_style {
+        theme::NavStyle::Text => {
+            if active {
+                pal.accent
+            } else if hovered {
+                pal.text_bright
+            } else {
+                pal.nav_text
+            }
+        }
+        theme::NavStyle::Pills => {
+            // rmhstudios.com's sidebar: a soft filled pill marks the page.
+            if active || hovered {
+                let fill = if active {
+                    pal.sidebar_selected
+                } else {
+                    pal.sidebar_hover
+                };
+                painter.rect_filled(rect, 10, fill);
+            }
+            pal.nav_text
+        }
+        theme::NavStyle::Glass => {
+            if active {
+                let style = theme::ButtonStyle {
+                    idle: (Color32::WHITE, Color32::from_rgb(0xc6, 0xe2, 0xfa)),
+                    hover: (Color32::WHITE, Color32::from_rgb(0xc6, 0xe2, 0xfa)),
+                    border: Color32::from_rgb(0x6f, 0x9c, 0xd0),
+                    radius: 4,
+                    gloss: true,
+                    shadow: true,
+                    ..pal.secondary
+                };
+                theme::paint_button_body(painter, rect, &style, false, false);
+            } else if hovered {
+                painter.rect_filled(rect, 4, Color32::from_rgba_unmultiplied(255, 255, 255, 120));
+                painter.rect_stroke(
+                    rect,
+                    4,
+                    egui::Stroke::new(1.0, Color32::from_rgb(0xa8, 0xd1, 0xf0)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if active {
+                pal.text_bright
+            } else {
+                pal.nav_text
+            }
+        }
+    };
+    let pos = egui::pos2(
+        rect.center().x - galley.size().x / 2.0,
+        rect.center().y - galley.size().y / 2.0,
+    );
+    painter.galley(pos, galley, color);
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
 }
 
 pub fn fraction(p: &Progress) -> f32 {
@@ -788,11 +1083,17 @@ fn merge_persona(into: &mut Persona, p: Persona) {
 }
 
 impl eframe::App for StearmhApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.handle_updates(&ctx);
 
+        crate::webview::pump();
+        self.web_events(&ctx);
+        theme::paint_backdrop(ui.painter(), ui.max_rect(), 0.0);
         if self.session.is_none() && self.offline.is_none() {
+            if let Some(pane) = &mut self.web.pane {
+                pane.hide();
+            }
             views::login::show(self, ui);
             self.toasts(&ctx);
             return;
@@ -804,12 +1105,23 @@ impl eframe::App for StearmhApp {
         if self.friends.open {
             views::friends::panel(self, ui);
         }
-        match self.location.tab {
-            Tab::Store => views::store::show(self, ui),
-            Tab::Library => views::library::show(self, ui),
-            Tab::Community => views::community::show(self, ui),
-            Tab::Profile => views::community::profile(self, ui),
-            Tab::Downloads => views::downloads::show(self, ui),
+        let web_tab = matches!(
+            self.location.tab,
+            Tab::Store | Tab::Community | Tab::Profile
+        );
+        if web_tab && self.web.active() && self.web_page(ui, frame) {
+            // The embedded Steam page fills the central panel.
+        } else {
+            if let Some(pane) = &mut self.web.pane {
+                pane.hide();
+            }
+            match self.location.tab {
+                Tab::Store => views::store::show(self, ui),
+                Tab::Library => views::library::show(self, ui),
+                Tab::Community => views::community::show(self, ui),
+                Tab::Profile => views::community::profile(self, ui),
+                Tab::Downloads => views::downloads::show(self, ui),
+            }
         }
         views::friends::chat_windows(self, &ctx);
         views::settings::window(self, &ctx);

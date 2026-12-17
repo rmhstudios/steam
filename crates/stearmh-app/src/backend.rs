@@ -40,6 +40,9 @@ pub enum Command {
     Logout {
         forget: bool,
     },
+    /// Mint a web access token so the embedded store and community pages
+    /// are signed in.
+    WebSession,
     LoadStoreFront,
     StoreSearch(String),
     LoadAppDetails(u32),
@@ -98,6 +101,11 @@ pub enum Update {
         account: String,
     },
     PersonaName(String),
+    /// A web access token for the embedded Steam pages.
+    WebSession {
+        steam_id: SteamId,
+        access_token: String,
+    },
     /// Session ended. `reconnecting` means STEArMh is trying to restore it.
     Disconnected {
         reason: String,
@@ -310,6 +318,19 @@ async fn handle(s: S, cmd: Command) {
                 credentials::delete_refresh_token(&account);
             }
             s.emit(Update::LoggedOut);
+        }
+        Command::WebSession => {
+            let tokens = s.session_tokens.lock().expect("tokens lock").clone();
+            if let (Ok(client), Some((_, refresh))) = (s.logged_in_client(), tokens) {
+                let steam_id = client.steam_id();
+                match stearmh_steam::auth::web_access_token(&client, &refresh, steam_id).await {
+                    Ok(access_token) => s.emit(Update::WebSession {
+                        steam_id,
+                        access_token,
+                    }),
+                    Err(e) => tracing::warn!("web sign-in failed: {e}"),
+                }
+            }
         }
         Command::LoadStoreFront => {
             let r = store::front_page(&s.locale())
@@ -1038,8 +1059,22 @@ async fn launch(s: &S, app_id: u32) -> Result<(), String> {
     });
     let s2 = s.clone();
     let runtime = s.runtime.clone();
+    let started = std::time::Instant::now();
     std::thread::spawn(move || {
-        let _ = child.wait();
+        let status = child.wait();
+        // A Steamworks game that cannot reach a Steam client usually quits
+        // straight away, often with an error code. Say why instead of failing
+        // silently.
+        let quick_failure = started.elapsed() < std::time::Duration::from_secs(10)
+            && status.as_ref().is_ok_and(|st| !st.success());
+        if quick_failure {
+            s2.emit(Update::Error(
+                "The game closed right after starting. Games that use Steamworks features \
+                 (achievements, multiplayer, DRM) need a Steam client service, which \
+                 STEArMh does not provide yet. See docs/PARITY.md."
+                    .into(),
+            ));
+        }
         runtime.spawn(async move {
             if let Ok(c) = s2.logged_in_client() {
                 let _ = c.set_games_played(&[]);

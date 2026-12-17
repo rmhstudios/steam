@@ -57,17 +57,14 @@ pub fn show(app: &mut StearmhApp, ui: &mut egui::Ui) {
     let all = entries(app);
     egui::Panel::left("library-sidebar")
         .resizable(true)
+        .show_separator_line(theme::p().side_inset == 0)
         .default_size(280.0)
         .size_range(200.0..=420.0)
-        .frame(
-            egui::Frame::new()
-                .fill(theme::SIDEBAR_BG)
-                .inner_margin(Margin::same(8)),
-        )
+        .frame(theme::side_frame(theme::p().sidebar_bg))
         .show(ui, |ui| sidebar(app, ui, &all));
 
     egui::CentralPanel::default()
-        .frame(egui::Frame::new().fill(theme::LIBRARY_BG))
+        .frame(egui::Frame::new().fill(theme::p().library_bg))
         .show(ui, |ui| match app.location.library.clone() {
             LibraryPage::Home => home(app, ui, &all),
             LibraryPage::Game(id) => game_page(app, ui, id),
@@ -76,11 +73,11 @@ pub fn show(app: &mut StearmhApp, ui: &mut egui::Ui) {
 
 fn sidebar(app: &mut StearmhApp, ui: &mut egui::Ui, all: &[Entry]) {
     let home_selected = app.location.library == LibraryPage::Home;
-    let home = egui::Button::new(RichText::new("Home").color(theme::TEXT_BRIGHT))
+    let home = egui::Button::new(RichText::new("Home").color(theme::p().text_bright))
         .fill(if home_selected {
-            theme::SIDEBAR_SELECTED
+            theme::p().sidebar_selected
         } else {
-            theme::PANEL
+            theme::p().panel
         })
         .min_size(Vec2::new(ui.available_width(), 30.0));
     if ui.add(home).clicked() {
@@ -114,7 +111,7 @@ fn sidebar(app: &mut StearmhApp, ui: &mut egui::Ui, all: &[Entry]) {
     ui.label(
         RichText::new(format!("ALL ({})", visible.len()))
             .size(11.0)
-            .color(theme::TEXT_DIM),
+            .color(theme::p().text_dim),
     );
     if !app.library.owned_loaded && app.session.is_some() {
         ui.horizontal(|ui| {
@@ -133,9 +130,9 @@ fn sidebar(app: &mut StearmhApp, ui: &mut egui::Ui, all: &[Entry]) {
                 let (rect, resp) =
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::click());
                 let bg = if selected {
-                    theme::SIDEBAR_SELECTED
+                    theme::p().sidebar_selected
                 } else if resp.hovered() {
-                    theme::SIDEBAR_HOVER
+                    theme::p().sidebar_hover
                 } else {
                     Color32::TRANSPARENT
                 };
@@ -147,14 +144,14 @@ fn sidebar(app: &mut StearmhApp, ui: &mut egui::Ui, all: &[Entry]) {
                     .clone()
                     .is_some_and(|icon| paint_art(ui, icon, icon_rect, 2))
                 {
-                    ui.painter().rect_filled(icon_rect, 2, theme::PANEL);
+                    ui.painter().rect_filled(icon_rect, 2, theme::p().panel);
                 }
                 let color = if app.library.running.contains(&e.app_id) {
-                    theme::IN_GAME
+                    theme::p().in_game
                 } else if e.installed {
-                    theme::TEXT_BRIGHT
+                    theme::p().text_bright
                 } else {
-                    theme::TEXT_DIM
+                    theme::p().text_dim
                 };
                 let mut name = e.name.clone();
                 if app.library.updates.contains(&e.app_id) {
@@ -200,33 +197,33 @@ fn paint_art(ui: &egui::Ui, url: String, rect: egui::Rect, radius: u8) -> bool {
 fn capsule(ui: &mut egui::Ui, app_id: u32, name: &str, w: f32) -> egui::Response {
     let h = w * 1.5;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
-    ui.painter().rect_filled(rect, 3, theme::PANEL);
+    ui.painter().rect_filled(rect, 3, theme::p().panel);
     // Fallback title shows until (or if) the artwork loads.
     // Steam's placeholder capsule: a dark gradient with the title wrapped
     // in the middle.
     theme::gradient(
         ui.painter(),
         rect,
-        egui::Color32::from_rgb(0x32, 0x3a, 0x46),
-        egui::Color32::from_rgb(0x1e, 0x23, 0x2b),
+        theme::p().placeholder.0,
+        theme::p().placeholder.1,
         false,
     );
     let galley = ui.painter().layout(
         name.to_owned(),
         crate::fonts::font(14.0, crate::fonts::Weight::Medium),
-        theme::TEXT,
+        theme::p().text,
         rect.width() - 16.0,
     );
     let pos = rect.center() - galley.size() / 2.0;
     ui.painter()
         .with_clip_rect(rect.shrink(4.0))
-        .galley(pos, galley, theme::TEXT);
+        .galley(pos, galley, theme::p().text);
     paint_art(ui, art::capsule_portrait(app_id), rect, 3);
     if resp.hovered() {
         ui.painter().rect_stroke(
             rect,
             3,
-            egui::Stroke::new(2.0, theme::ACCENT),
+            egui::Stroke::new(2.0, theme::p().accent),
             egui::StrokeKind::Inside,
         );
     }
@@ -259,7 +256,7 @@ fn home(app: &mut StearmhApp, ui: &mut egui::Ui, all: &[Entry]) {
                     ui.label(
                         RichText::new("Recent Games")
                             .size(16.0)
-                            .color(theme::TEXT_BRIGHT),
+                            .color(theme::p().text_bright),
                     );
                     ui.add_space(6.0);
                     ScrollArea::horizontal().id_salt("recent").show(ui, |ui| {
@@ -276,7 +273,7 @@ fn home(app: &mut StearmhApp, ui: &mut egui::Ui, all: &[Entry]) {
                 ui.label(
                     RichText::new(format!("All Games ({})", all.len()))
                         .size(16.0)
-                        .color(theme::TEXT_BRIGHT),
+                        .color(theme::p().text_bright),
                 );
                 ui.add_space(6.0);
                 let w = 150.0;
@@ -323,12 +320,12 @@ fn game_page(app: &mut StearmhApp, ui: &mut egui::Ui, app_id: u32) {
         let (hero, _) = ui.allocate_exact_size(Vec2::new(w, hero_h), Sense::hover());
         let painter = ui.painter();
         // Gradient backdrop shown until (or instead of) the hero artwork.
-        let top = Color32::from_rgb(0x2b, 0x3a, 0x4f);
+        let top = theme::p().hero_top;
         let mut mesh = egui::Mesh::default();
         mesh.colored_vertex(hero.left_top(), top);
         mesh.colored_vertex(hero.right_top(), top);
-        mesh.colored_vertex(hero.right_bottom(), theme::LIBRARY_BG);
-        mesh.colored_vertex(hero.left_bottom(), theme::LIBRARY_BG);
+        mesh.colored_vertex(hero.right_bottom(), theme::p().library_bg);
+        mesh.colored_vertex(hero.left_bottom(), theme::p().library_bg);
         mesh.add_triangle(0, 1, 2);
         mesh.add_triangle(0, 2, 3);
         painter.add(mesh);
@@ -343,20 +340,20 @@ fn game_page(app: &mut StearmhApp, ui: &mut egui::Ui, app_id: u32) {
                 Align2::LEFT_CENTER,
                 &name,
                 FontId::proportional(34.0),
-                theme::TEXT_BRIGHT,
+                theme::p().on_art,
             );
         }
 
         // Action bar
         egui::Frame::new()
-            .fill(Color32::from_rgb(0x20, 0x26, 0x2f))
+            .fill(theme::p().game_bar)
             .inner_margin(Margin::symmetric(24, 12))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     if let Some((progress, rate)) = &download {
                         ui.vertical(|ui| {
-                            ui.label(RichText::new("DOWNLOADING").bold().color(theme::ACCENT));
+                            ui.label(RichText::new("DOWNLOADING").bold().color(theme::p().accent));
                             ui.add(
                                 egui::ProgressBar::new(fraction(progress))
                                     .desired_width(260.0)
@@ -379,8 +376,8 @@ fn game_page(app: &mut StearmhApp, ui: &mut egui::Ui, app_id: u32) {
                         theme::filled_button(
                             ui,
                             "RUNNING",
-                            theme::PANEL,
-                            theme::PANEL,
+                            theme::p().panel,
+                            theme::p().panel,
                             Vec2::new(170.0, 48.0),
                         );
                     } else if installed.as_ref().is_some_and(|i| i.is_fully_installed()) && !update
@@ -464,18 +461,22 @@ fn game_page(app: &mut StearmhApp, ui: &mut egui::Ui, app_id: u32) {
                     }
                 });
                 ui.add_space(16.0);
-                ui.label(RichText::new(&name).size(22.0).color(theme::TEXT_BRIGHT));
+                ui.label(
+                    RichText::new(&name)
+                        .size(22.0)
+                        .color(theme::p().text_bright),
+                );
                 if let Some(i) = &installed {
                     ui.label(
                         RichText::new(format!("Installed at {}", i.path().display()))
                             .size(11.0)
-                            .color(theme::TEXT_DIM),
+                            .color(theme::p().text_dim),
                     );
                 }
                 if owned.as_ref().is_some_and(|g| g.family_shared) {
                     ui.label(
                         RichText::new("Shared with you by your Steam Family")
-                            .color(theme::TEXT_DIM),
+                            .color(theme::p().text_dim),
                     );
                 }
                 // Friends who play this
@@ -494,7 +495,7 @@ fn game_page(app: &mut StearmhApp, ui: &mut egui::Ui, app_id: u32) {
                     ui.label(
                         RichText::new("FRIENDS PLAYING")
                             .size(12.0)
-                            .color(theme::TEXT_DIM),
+                            .color(theme::p().text_dim),
                     );
                     ui.label(friends_playing.join(", "));
                 }
@@ -504,7 +505,7 @@ fn game_page(app: &mut StearmhApp, ui: &mut egui::Ui, app_id: u32) {
 
 fn stat(ui: &mut egui::Ui, label: &str, value: &str) {
     ui.vertical(|ui| {
-        ui.label(RichText::new(label).size(10.5).color(theme::TEXT_DIM));
+        ui.label(RichText::new(label).size(10.5).color(theme::p().text_dim));
         ui.label(RichText::new(value).size(13.0));
     });
     ui.add_space(18.0);
@@ -525,7 +526,7 @@ pub fn dialogs(app: &mut StearmhApp, ctx: &egui::Context) {
                 ui.label(
                     RichText::new("LAUNCH OPTIONS")
                         .size(12.0)
-                        .color(theme::TEXT_DIM),
+                        .color(theme::p().text_dim),
                 );
                 ui.label(
                     RichText::new(
@@ -546,7 +547,7 @@ pub fn dialogs(app: &mut StearmhApp, ctx: &egui::Context) {
                     ui.label(
                         RichText::new("INSTALLED FILES")
                             .size(12.0)
-                            .color(theme::TEXT_DIM),
+                            .color(theme::p().text_dim),
                     );
                     ui.label(format!(
                         "Size of installation: {}",
@@ -566,7 +567,7 @@ pub fn dialogs(app: &mut StearmhApp, ctx: &egui::Context) {
                     });
                     ui.add_space(6.0);
                     if ui
-                        .button(RichText::new("Uninstall").color(theme::ERROR))
+                        .button(RichText::new("Uninstall").color(theme::p().error))
                         .clicked()
                     {
                         app.library.confirm_uninstall = Some(app_id);

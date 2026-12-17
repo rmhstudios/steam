@@ -26,22 +26,32 @@ pub fn qr_image(url: &str) -> Option<ColorImage> {
 
 pub fn show(app: &mut StearmhApp, ui: &mut egui::Ui) {
     egui::CentralPanel::default()
-        .frame(egui::Frame::new().fill(theme::TITLE_BAR))
+        .frame(egui::Frame::new().fill(if theme::p().backdrop == theme::Backdrop::Flat {
+            theme::p().title_bar
+        } else {
+            Color32::TRANSPARENT
+        }))
         .show(ui, |ui| {
             let avail = ui.available_size();
             ui.add_space((avail.y * 0.12).max(20.0));
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new("STEArMh").size(40.0).bold().color(theme::TEXT_BRIGHT));
-                ui.label(RichText::new("A fast, native client for the Steam® network").color(theme::TEXT_DIM));
+                ui.label(RichText::new("STEArMh").size(40.0).bold().color(theme::p().text_bright));
+                ui.label(RichText::new("A fast, native client for the Steam® network").color(theme::p().text_dim));
                 ui.add_space(24.0);
             });
             let width = 760.0_f32.min(avail.x - 40.0);
             ui.horizontal(|ui| {
                 ui.add_space(((avail.x - width) / 2.0).max(0.0));
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(0x18, 0x1a, 0x21))
+                    .fill(theme::p().login_card)
                     .inner_margin(Margin::same(32))
-                    .corner_radius(4)
+                    .corner_radius(theme::p().card_radius.max(4))
+                    .stroke(egui::Stroke::new(1.0, theme::p().card_stroke))
+                    .shadow(if theme::p().shadow {
+                        egui::Shadow { offset: [0, 12], blur: 32, spread: 0, color: Color32::from_black_alpha(40) }
+                    } else {
+                        egui::Shadow::NONE
+                    })
                     .show(ui, |ui| {
                         ui.set_width(width - 64.0);
                         match app.login.stage.clone() {
@@ -56,12 +66,12 @@ pub fn show(app: &mut StearmhApp, ui: &mut egui::Ui) {
                 ui.label(
                     RichText::new("STEArMh is an independent open-source project and is not affiliated with or endorsed by Valve Corporation.")
                         .size(11.0)
-                        .color(theme::TEXT_DIM),
+                        .color(theme::p().text_dim),
                 );
                 ui.label(
                     RichText::new("Your password is sent only to Steam, encrypted. STEArMh never stores it.")
                         .size(11.0)
-                        .color(theme::TEXT_DIM),
+                        .color(theme::p().text_dim),
                 );
             });
         });
@@ -70,7 +80,7 @@ pub fn show(app: &mut StearmhApp, ui: &mut egui::Ui) {
 fn error_line(app: &StearmhApp, ui: &mut egui::Ui) {
     if let Some(e) = &app.login.error {
         ui.add_space(6.0);
-        ui.label(RichText::new(e).color(theme::ERROR));
+        ui.label(RichText::new(e).color(theme::p().error));
     }
 }
 
@@ -81,7 +91,7 @@ fn credentials(app: &mut StearmhApp, ui: &mut egui::Ui, stage: &LoginStage) {
             RichText::new("SIGN IN WITH ACCOUNT NAME")
                 .size(12.0)
                 .bold()
-                .color(theme::LOGIN_LABEL_BLUE),
+                .color(theme::p().login_label_blue),
         );
         ui.add(
             egui::TextEdit::singleline(&mut app.login.account)
@@ -93,7 +103,7 @@ fn credentials(app: &mut StearmhApp, ui: &mut egui::Ui, stage: &LoginStage) {
             RichText::new("PASSWORD")
                 .size(12.0)
                 .bold()
-                .color(theme::LOGIN_LABEL_GREY),
+                .color(theme::p().login_label_grey),
         );
         let pw = ui.add(
             egui::TextEdit::singleline(&mut app.login.password)
@@ -108,7 +118,7 @@ fn credentials(app: &mut StearmhApp, ui: &mut egui::Ui, stage: &LoginStage) {
         let enter = pw.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         ui.vertical_centered(|ui| {
             let clicked =
-                theme::steam_button(ui, "Sign in", theme::SIGN_IN, Vec2::new(270.0, 44.0))
+                theme::steam_button(ui, "Sign in", theme::p().sign_in, Vec2::new(270.0, 44.0))
                     .clicked();
             if (clicked || enter) && can_submit {
                 let password = std::mem::take(&mut app.login.password);
@@ -136,7 +146,7 @@ fn credentials(app: &mut StearmhApp, ui: &mut egui::Ui, stage: &LoginStage) {
                 RichText::new("OR SIGN IN WITH QR")
                     .size(12.0)
                     .bold()
-                    .color(theme::LOGIN_LABEL_BLUE),
+                    .color(theme::p().login_label_blue),
             );
             ui.add_space(8.0);
             match (stage, &app.login.qr) {
@@ -145,7 +155,7 @@ fn credentials(app: &mut StearmhApp, ui: &mut egui::Ui, stage: &LoginStage) {
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new("Use the Steam Mobile App to sign in via QR code")
-                            .color(theme::TEXT_DIM),
+                            .color(theme::p().text_dim),
                     );
                     if ui.link("Cancel").clicked() {
                         app.send(Command::CancelLogin);
@@ -154,14 +164,21 @@ fn credentials(app: &mut StearmhApp, ui: &mut egui::Ui, stage: &LoginStage) {
                 _ => {
                     let (rect, resp) =
                         ui.allocate_exact_size(Vec2::splat(200.0), egui::Sense::click());
-                    ui.painter()
-                        .rect_filled(rect, 4, Color32::from_rgb(0x2a, 0x2e, 0x36));
+                    ui.painter().rect_filled(
+                        rect,
+                        theme::p().widget_radius.min(12),
+                        if theme::p().dark {
+                            theme::p().panel
+                        } else {
+                            theme::p().faint_bg
+                        },
+                    );
                     ui.painter().text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
                         "Show QR code",
                         egui::FontId::proportional(16.0),
-                        theme::TEXT,
+                        theme::p().text,
                     );
                     if resp
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -187,7 +204,7 @@ fn guard(
         ui.label(
             RichText::new("Steam Guard")
                 .size(24.0)
-                .color(theme::TEXT_BRIGHT),
+                .color(theme::p().text_bright),
         );
         ui.add_space(8.0);
         match &code {
@@ -225,13 +242,14 @@ fn guard(
             ui.add_space(14.0);
             ui.label(
                 RichText::new("You can also approve this sign-in in the Steam Mobile App.")
-                    .color(theme::TEXT_DIM),
+                    .color(theme::p().text_dim),
             );
         }
         if email_link {
             ui.add_space(6.0);
             ui.label(
-                RichText::new("Or click the link in the email we sent you.").color(theme::TEXT_DIM),
+                RichText::new("Or click the link in the email we sent you.")
+                    .color(theme::p().text_dim),
             );
         }
         error_line(app, ui);

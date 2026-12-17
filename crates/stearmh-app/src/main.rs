@@ -9,6 +9,7 @@ mod fonts;
 mod images;
 mod theme;
 mod views;
+mod webview;
 
 use eframe::egui;
 
@@ -38,6 +39,7 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         renderer,
+        event_loop_builder: event_loop_hook(),
         viewport: egui::ViewportBuilder::default()
             .with_title("STEArMh")
             .with_app_id("io.github.rmhstudios.stearmh")
@@ -52,4 +54,23 @@ fn main() -> eframe::Result {
     );
     runtime.shutdown_timeout(std::time::Duration::from_secs(2));
     result
+}
+
+/// On Linux the embedded store is an X11 child window, so the app runs on X11
+/// (XWayland under Wayland), as the official client does. `STEARMH_WAYLAND=1`
+/// keeps native Wayland; the store then uses STEArMh's built-in pages.
+#[cfg(target_os = "linux")]
+fn event_loop_hook() -> Option<eframe::EventLoopBuilderHook> {
+    if std::env::var_os("STEARMH_WAYLAND").is_some() {
+        return None;
+    }
+    Some(Box::new(|builder| {
+        use winit::platform::x11::EventLoopBuilderExtX11 as _;
+        builder.with_x11();
+    }))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn event_loop_hook() -> Option<eframe::EventLoopBuilderHook> {
+    None
 }

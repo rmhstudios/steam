@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use eframe::egui::{self, Align, Color32, Layout, Margin, RichText, ScrollArea, Sense, Vec2};
+use eframe::egui::{self, Align, Color32, Layout, RichText, ScrollArea, Sense, Vec2};
 use stearmh_steam::{EFriendRelationship, EPersonaState, Persona, SteamId};
 
 use crate::app::StearmhApp;
@@ -12,9 +12,9 @@ use crate::theme;
 
 fn status_color(p: Option<&Persona>) -> Color32 {
     match p {
-        Some(p) if p.game_app_id.is_some() || p.game_name.is_some() => theme::IN_GAME,
-        Some(p) if p.state.is_some_and(EPersonaState::is_online) => theme::ONLINE,
-        _ => theme::OFFLINE,
+        Some(p) if p.game_app_id.is_some() || p.game_name.is_some() => theme::p().in_game,
+        Some(p) if p.state.is_some_and(EPersonaState::is_online) => theme::p().online,
+        _ => theme::p().offline,
     }
 }
 
@@ -42,16 +42,17 @@ fn status_text(p: Option<&Persona>, app: &StearmhApp) -> String {
 pub fn panel(app: &mut StearmhApp, ui: &mut egui::Ui) {
     egui::Panel::right("friends")
         .resizable(true)
+        .show_separator_line(theme::p().side_inset == 0)
         .default_size(270.0)
         .size_range(220.0..=420.0)
-        .frame(
-            egui::Frame::new()
-                .fill(Color32::from_rgb(0x1e, 0x20, 0x25))
-                .inner_margin(Margin::same(8)),
-        )
+        .frame(theme::side_frame(theme::p().friends_bg))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("FRIENDS").bold().color(theme::TEXT_BRIGHT));
+                ui.label(
+                    RichText::new("FRIENDS")
+                        .bold()
+                        .color(theme::p().text_bright),
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.small_button("x").clicked() {
                         app.friends.open = false;
@@ -100,7 +101,7 @@ pub fn panel(app: &mut StearmhApp, ui: &mut egui::Ui) {
                     ui.label(
                         RichText::new(format!("FRIEND REQUESTS ({})", pending.len()))
                             .size(11.0)
-                            .color(theme::ACCENT),
+                            .color(theme::p().accent),
                     );
                     for id in pending {
                         ui.horizontal(|ui| {
@@ -126,7 +127,7 @@ pub fn panel(app: &mut StearmhApp, ui: &mut egui::Ui) {
                     ui.label(
                         RichText::new(format!("{title} ({})", members.len()))
                             .size(11.0)
-                            .color(theme::TEXT_DIM),
+                            .color(theme::p().text_dim),
                     );
                     for (id, _, name) in members {
                         let p = app.friends.personas.get(id);
@@ -135,7 +136,7 @@ pub fn panel(app: &mut StearmhApp, ui: &mut egui::Ui) {
                             Sense::click(),
                         );
                         if resp.hovered() {
-                            ui.painter().rect_filled(rect, 2, theme::SIDEBAR_HOVER);
+                            ui.painter().rect_filled(rect, 2, theme::p().sidebar_hover);
                         }
                         let avatar_rect = egui::Rect::from_min_size(
                             rect.min + Vec2::new(2.0, 4.0),
@@ -169,7 +170,7 @@ pub fn panel(app: &mut StearmhApp, ui: &mut egui::Ui) {
                             egui::Align2::LEFT_TOP,
                             status_text(p, app).replace('\n', " · "),
                             egui::FontId::proportional(10.5),
-                            theme::TEXT_DIM,
+                            theme::p().text_dim,
                         );
                         if resp.double_clicked() || resp.clicked() {
                             open_chat = Some(*id);
@@ -184,7 +185,7 @@ pub fn panel(app: &mut StearmhApp, ui: &mut egui::Ui) {
                                 ui.close();
                             }
                             if ui
-                                .button(RichText::new("Remove Friend").color(theme::ERROR))
+                                .button(RichText::new("Remove Friend").color(theme::p().error))
                                 .clicked()
                             {
                                 app.backend.send(Command::RemoveFriend(*id));
@@ -201,7 +202,7 @@ pub fn panel(app: &mut StearmhApp, ui: &mut egui::Ui) {
                 ui.label(
                     RichText::new("ADD A FRIEND (SteamID64)")
                         .size(11.0)
-                        .color(theme::TEXT_DIM),
+                        .color(theme::p().text_dim),
                 );
                 ui.horizontal(|ui| {
                     ui.add(
@@ -241,86 +242,108 @@ pub fn chat_windows(app: &mut StearmhApp, ctx: &egui::Context) {
         let status = status_text(persona.as_ref(), app);
         let mut open = true;
         let mut send = None;
-        egui::Window::new(&name)
-            .id(egui::Id::unique(("chat", id.0)))
-            .open(&mut open)
-            .default_size([380.0, 460.0])
-            .min_width(300.0)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if let Some(p) = &persona {
-                        ui.add(
-                            egui::Image::new(p.avatar_url()).fit_to_exact_size(Vec2::splat(36.0)),
-                        );
-                    }
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(&name)
-                                .color(status_color(persona.as_ref()))
-                                .bold(),
-                        );
-                        ui.label(
-                            RichText::new(status.replace('\n', " · "))
-                                .size(11.0)
-                                .color(theme::TEXT_DIM),
-                        );
-                    });
-                });
-                ui.separator();
-                let chat = app.friends.chats.get_mut(&id).expect("chat exists");
-                chat.unread = 0;
-                let input_h = 70.0;
-                ScrollArea::vertical()
-                    .stick_to_bottom(true)
-                    .auto_shrink(false)
-                    .max_height(ui.available_height() - input_h)
+        // Each chat is its own OS window, as in Steam. That also keeps it
+        // above the embedded store and community pages.
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of(("chat", id.0)),
+            egui::ViewportBuilder::default()
+                .with_title(format!("{name} - Chat"))
+                .with_inner_size([380.0, 460.0])
+                .with_min_inner_size([300.0, 300.0]),
+            |ui, _class| {
+                if ui.ctx().input(|i| i.viewport().close_requested()) {
+                    open = false;
+                }
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::new()
+                            .fill(theme::p().panel)
+                            .inner_margin(egui::Margin::same(10)),
+                    )
                     .show(ui, |ui| {
-                        let mut last_from = None;
-                        for line in &chat.lines {
-                            if last_from != Some(line.from) {
-                                ui.add_space(6.0);
-                                let (who, color) = if line.from == me {
-                                    (my_name.as_str(), theme::ACCENT)
-                                } else {
-                                    (name.as_str(), theme::ONLINE)
-                                };
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(who).color(color).bold());
-                                    ui.label(
-                                        RichText::new(theme::date(u64::from(line.timestamp)))
-                                            .size(10.0)
-                                            .color(theme::TEXT_DIM),
-                                    );
-                                });
-                                last_from = Some(line.from);
+                        ui.horizontal(|ui| {
+                            if let Some(p) = &persona {
+                                ui.add(
+                                    egui::Image::new(p.avatar_url())
+                                        .fit_to_exact_size(Vec2::splat(36.0)),
+                                );
                             }
-                            ui.add(egui::Label::new(&line.text).wrap());
-                        }
-                        if chat.typing_until.is_some_and(|t| t > Instant::now()) {
-                            ui.label(
-                                RichText::new(format!("{name} is typing…"))
-                                    .italics()
-                                    .size(11.0)
-                                    .color(theme::TEXT_DIM),
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(&name)
+                                        .color(status_color(persona.as_ref()))
+                                        .bold(),
+                                );
+                                ui.label(
+                                    RichText::new(status.replace('\n', " · "))
+                                        .size(11.0)
+                                        .color(theme::p().text_dim),
+                                );
+                            });
+                        });
+                        ui.separator();
+                        let chat = app.friends.chats.get_mut(&id).expect("chat exists");
+                        chat.unread = 0;
+                        let input_h = 70.0;
+                        ScrollArea::vertical()
+                            .stick_to_bottom(true)
+                            .auto_shrink(false)
+                            .max_height(ui.available_height() - input_h)
+                            .show(ui, |ui| {
+                                let mut last_from = None;
+                                for line in &chat.lines {
+                                    if last_from != Some(line.from) {
+                                        ui.add_space(6.0);
+                                        let (who, color) = if line.from == me {
+                                            (my_name.as_str(), theme::p().accent)
+                                        } else {
+                                            (name.as_str(), theme::p().online)
+                                        };
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(who).color(color).bold());
+                                            ui.label(
+                                                RichText::new(theme::date(u64::from(
+                                                    line.timestamp,
+                                                )))
+                                                .size(10.0)
+                                                .color(theme::p().text_dim),
+                                            );
+                                        });
+                                        last_from = Some(line.from);
+                                    }
+                                    ui.add(egui::Label::new(&line.text).wrap());
+                                }
+                                if chat.typing_until.is_some_and(|t| t > Instant::now()) {
+                                    ui.label(
+                                        RichText::new(format!("{name} is typing…"))
+                                            .italics()
+                                            .size(11.0)
+                                            .color(theme::p().text_dim),
+                                    );
+                                }
+                            });
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            let resp = ui.add(
+                                egui::TextEdit::multiline(&mut chat.input)
+                                    .desired_rows(2)
+                                    .desired_width(ui.available_width() - 60.0)
+                                    .hint_text("Type a message"),
                             );
-                        }
+                            let enter = resp.has_focus()
+                                && ui.input(|i| {
+                                    i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
+                                });
+                            if (ui.button("Send").clicked() || enter)
+                                && !chat.input.trim().is_empty()
+                            {
+                                send = Some(chat.input.trim().to_owned());
+                                chat.input.clear();
+                            }
+                        });
                     });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    let resp = ui.add(
-                        egui::TextEdit::multiline(&mut chat.input)
-                            .desired_rows(2)
-                            .desired_width(ui.available_width() - 60.0)
-                            .hint_text("Type a message"),
-                    );
-                    let enter = resp.has_focus()
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
-                    if (ui.button("Send").clicked() || enter) && !chat.input.trim().is_empty() {
-                        send = Some(chat.input.trim().to_owned());
-                        chat.input.clear();
-                    }
-                });
-            });
+            },
+        );
         if let Some(text) = send {
             app.send(Command::SendChat { to: id, text });
         }
