@@ -1,0 +1,1055 @@
+//! The network/IO side of the app. Runs on a Tokio runtime and talks to the UI
+//! exclusively through [`Command`]s (UI → backend) and [`Update`]s (backend → UI),
+//! so the UI thread never blocks on the network or disk.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use eframe::egui;
+use stearmh_library::{Dirs, InstalledApp, LibraryFolder, Settings};
+use stearmh_steam::apps::OwnedGame;
+use stearmh_steam::auth::{AuthSession, Confirmation, Tokens};
+use stearmh_steam::content::{self, CancelToken, Progress, TargetOs};
+use stearmh_steam::store::{self, AppDetails, SearchItem, StoreFront, StoreLocale};
+use stearmh_steam::{
+    EChatEntryType, EFriendRelationship, EPersonaState, EResult, Error as SteamError, Event,
+    LogonCredentials, Persona, SteamClient, SteamId,
+};
+use stearmh_vdf::KeyValues;
+use tokio::sync::mpsc;
+use tracing::{info, warn};
+
+use crate::credentials;
+
+/// Requests from the UI.
+#[derive(Debug)]
+pub enum Command {
+    LoginPassword {
+        account: String,
+        password: String,
+        remember: bool,
+    },
+    LoginQr,
+    SubmitGuardCode(String),
+    CancelLogin,
+    Resume {
+        account: String,
+    },
+    Logout {
+        forget: bool,
+    },
+    LoadStoreFront,
+    StoreSearch(String),
+    LoadAppDetails(u32),
+    RefreshLibrary,
+    LoadOwnedGames,
+    Install {
+        app_id: u32,
+        library: Option<PathBuf>,
+    },
+    CancelDownload(u32),
+    Uninstall(u32),
+    Launch(u32),
+    RequestFreeLicense(u32),
+    SetPersonaState(EPersonaState),
+    SendChat {
+        to: SteamId,
+        text: String,
+    },
+    LoadChatHistory(SteamId),
+    AddFriend(SteamId),
+    RemoveFriend(SteamId),
+    SaveSettings(Box<Settings>),
+}
+
+/// What the login screen should show.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LoginStage {
+    Idle,
+    Working(String),
+    /// Steam Guard: `code` is the code type to ask for; `mobile` means the app can approve too.
+    Guard {
+        code: Option<Confirmation>,
+        mobile: bool,
+        email_link: bool,
+    },
+    Qr {
+        url: String,
+    },
+}
+
+/// A chat line for the UI.
+#[derive(Debug, Clone)]
+pub struct ChatLine {
+    pub from: SteamId,
+    pub text: String,
+    pub timestamp: u32,
+}
+
+/// Notifications from the backend.
+#[derive(Debug)]
+pub enum Update {
+    Login(LoginStage),
+    LoginError(String),
+    LoggedIn {
+        steam_id: SteamId,
+        account: String,
+    },
+    PersonaName(String),
+    /// Session ended. `reconnecting` means STEArMh is trying to restore it.
+    Disconnected {
+        reason: String,
+        reconnecting: bool,
+    },
+    LoggedOut,
+    Toast(String),
+    Error(String),
+    StoreFront(Result<StoreFront, String>),
+    SearchResults(String, Vec<SearchItem>),
+    AppDetails(u32, Result<Box<AppDetails>, String>),
+    OwnedGames(Vec<OwnedGame>),
+    Installed {
+        apps: BTreeMap<u32, InstalledApp>,
+        libraries: Vec<LibraryFolder>,
+    },
+    UpdatesAvailable(HashSet<u32>),
+    Friends {
+        incremental: bool,
+        friends: Vec<(SteamId, EFriendRelationship)>,
+    },
+    Personas(Vec<Persona>),
+    Chat {
+        friend: SteamId,
+        line: ChatLine,
+    },
+    Typing(SteamId),
+    ChatHistory(SteamId, Vec<ChatLine>),
+    DownloadStarted {
+        app_id: u32,
+        name: String,
+    },
+    DownloadProgress {
+        app_id: u32,
+        progress: Progress,
+    },
+    DownloadFinished {
+        app_id: u32,
+        error: Option<String>,
+    },
+    GameRunning {
+        app_id: u32,
+        running: bool,
+    },
+}
+
+/// UI-side handle for sending commands.
+#[derive(Clone)]
+pub struct BackendHandle {
+    tx: mpsc::UnboundedSender<Command>,
+}
+
+impl BackendHandle {
+    pub fn send(&self, cmd: Command) {
+        let _ = self.tx.send(cmd);
+    }
+}
+
+struct Shared {
+    ui_tx: std::sync::mpsc::Sender<Update>,
+    egui: egui::Context,
+    runtime: tokio::runtime::Handle,
+    dirs: Dirs,
+    settings: Mutex<Settings>,
+    client: Mutex<Option<SteamClient>>,
+    auth: tokio::sync::Mutex<Option<(AuthSession, bool)>>,
+    login_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// (account name, refresh token) for the live session; used to reconnect.
+    session_tokens: Mutex<Option<(String, String)>>,
+    user_logged_out: std::sync::atomic::AtomicBool,
+    downloads: Mutex<HashMap<u32, CancelToken>>,
+    appinfo: Mutex<HashMap<u32, KeyValues>>,
+    friends: Mutex<HashSet<SteamId>>,
+}
+
+type S = Arc<Shared>;
+
+impl Shared {
+    fn emit(&self, u: Update) {
+        let _ = self.ui_tx.send(u);
+        self.egui.request_repaint();
+    }
+
+    fn client(&self) -> Option<SteamClient> {
+        self.client
+            .lock()
+            .expect("client lock")
+            .clone()
+            .filter(SteamClient::is_connected)
+    }
+
+    fn logged_in_client(&self) -> Result<SteamClient, String> {
+        self.client()
+            .filter(|c| c.session().logged_on)
+            .ok_or_else(|| "You are offline. Sign in to Steam to do this.".to_owned())
+    }
+
+    fn locale(&self) -> StoreLocale {
+        let s = self.settings.lock().expect("settings lock");
+        StoreLocale {
+            country: s.store_country.clone(),
+            language: s.store_language.clone(),
+        }
+    }
+
+    fn libraries(&self) -> Vec<LibraryFolder> {
+        let extra = self
+            .settings
+            .lock()
+            .expect("settings lock")
+            .extra_libraries
+            .clone();
+        stearmh_library::discover_libraries(&self.dirs, &extra)
+    }
+}
+
+/// Starts the backend. Returns the command handle and the update receiver.
+pub fn spawn(
+    runtime: tokio::runtime::Handle,
+    egui: egui::Context,
+    dirs: Dirs,
+    settings: Settings,
+) -> (BackendHandle, std::sync::mpsc::Receiver<Update>) {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+    let shared = Arc::new(Shared {
+        ui_tx,
+        egui,
+        runtime: runtime.clone(),
+        dirs,
+        settings: Mutex::new(settings),
+        client: Mutex::new(None),
+        auth: tokio::sync::Mutex::new(None),
+        login_task: Mutex::new(None),
+        session_tokens: Mutex::new(None),
+        user_logged_out: std::sync::atomic::AtomicBool::new(false),
+        downloads: Mutex::new(HashMap::new()),
+        appinfo: Mutex::new(HashMap::new()),
+        friends: Mutex::new(HashSet::new()),
+    });
+    runtime.spawn(async move {
+        while let Some(cmd) = rx.recv().await {
+            let s = shared.clone();
+            tokio::spawn(async move { handle(s, cmd).await });
+        }
+    });
+    (BackendHandle { tx }, ui_rx)
+}
+
+async fn handle(s: S, cmd: Command) {
+    match cmd {
+        Command::LoginPassword {
+            account,
+            password,
+            remember,
+        } => {
+            let task_s = s.clone();
+            let task = tokio::spawn(async move {
+                if let Err(e) = login_password(&task_s, &account, &password, remember).await {
+                    task_s.emit(Update::LoginError(friendly(&e)));
+                }
+            });
+            replace_login_task(&s, task);
+        }
+        Command::LoginQr => {
+            let task_s = s.clone();
+            let task = tokio::spawn(async move {
+                if let Err(e) = login_qr(&task_s).await {
+                    task_s.emit(Update::LoginError(friendly(&e)));
+                }
+            });
+            replace_login_task(&s, task);
+        }
+        Command::SubmitGuardCode(code) => {
+            let guard = s.auth.lock().await;
+            if let Some((session, _)) = guard.as_ref() {
+                let conf = session
+                    .confirmations
+                    .iter()
+                    .find(|c| c.needs_code())
+                    .cloned();
+                if let Some(conf) = conf
+                    && let Err(e) = session.submit_code(&conf, &code).await
+                {
+                    s.emit(Update::LoginError(friendly(&e)));
+                }
+            }
+        }
+        Command::CancelLogin => {
+            if let Some(t) = s.login_task.lock().expect("login lock").take() {
+                t.abort();
+            }
+            *s.auth.lock().await = None;
+            s.emit(Update::Login(LoginStage::Idle));
+        }
+        Command::Resume { account } => {
+            let task_s = s.clone();
+            let task = tokio::spawn(async move { resume(&task_s, &account).await });
+            replace_login_task(&s, task);
+        }
+        Command::Logout { forget } => {
+            s.user_logged_out
+                .store(true, std::sync::atomic::Ordering::Release);
+            if let Some(c) = s.client.lock().expect("client lock").take() {
+                let _ = c.logoff();
+            }
+            if let Some((account, _)) = s.session_tokens.lock().expect("tokens lock").take()
+                && forget
+            {
+                credentials::delete_refresh_token(&account);
+            }
+            s.emit(Update::LoggedOut);
+        }
+        Command::LoadStoreFront => {
+            let r = store::front_page(&s.locale())
+                .await
+                .map_err(|e| friendly(&e));
+            s.emit(Update::StoreFront(r));
+        }
+        Command::StoreSearch(term) => match store::search(&term, &s.locale()).await {
+            Ok(items) => s.emit(Update::SearchResults(term, items)),
+            Err(e) => s.emit(Update::Error(friendly(&e))),
+        },
+        Command::LoadAppDetails(app_id) => {
+            let r = store::app_details(app_id, &s.locale())
+                .await
+                .map(Box::new)
+                .map_err(|e| friendly(&e));
+            s.emit(Update::AppDetails(app_id, r));
+        }
+        Command::RefreshLibrary => refresh_installed(&s).await,
+        Command::LoadOwnedGames => load_owned_games(&s).await,
+        Command::Install { app_id, library } => install(&s, app_id, library).await,
+        Command::CancelDownload(app_id) => {
+            if let Some(token) = s.downloads.lock().expect("downloads lock").get(&app_id) {
+                token.cancel();
+            }
+        }
+        Command::Uninstall(app_id) => uninstall(&s, app_id).await,
+        Command::Launch(app_id) => {
+            if let Err(e) = launch(&s, app_id).await {
+                s.emit(Update::Error(e));
+            }
+        }
+        Command::RequestFreeLicense(app_id) => match s.logged_in_client() {
+            Ok(c) => match c.request_free_license(&[app_id]).await {
+                Ok(granted) if granted.contains(&app_id) => {
+                    s.emit(Update::Toast("Added to your library.".into()));
+                    load_owned_games(&s).await;
+                }
+                Ok(_) => s.emit(Update::Error(
+                    "Steam did not grant a license for this app.".into(),
+                )),
+                Err(e) => s.emit(Update::Error(friendly(&e))),
+            },
+            Err(e) => s.emit(Update::Error(e)),
+        },
+        Command::SetPersonaState(state) => {
+            if let Ok(c) = s.logged_in_client() {
+                let _ = c.set_persona_state(state);
+            }
+        }
+        Command::SendChat { to, text } => match s.logged_in_client() {
+            Ok(c) => match c.send_chat_message(to, &text).await {
+                Ok(ts) => {
+                    let line = ChatLine {
+                        from: c.steam_id(),
+                        text,
+                        timestamp: ts.max(now()),
+                    };
+                    s.emit(Update::Chat { friend: to, line });
+                }
+                Err(e) => s.emit(Update::Error(friendly(&e))),
+            },
+            Err(e) => s.emit(Update::Error(e)),
+        },
+        Command::LoadChatHistory(friend) => {
+            if let Ok(c) = s.logged_in_client()
+                && let Ok(history) = c.chat_history(friend, 50).await
+            {
+                let lines = history
+                    .into_iter()
+                    .map(|m| ChatLine {
+                        from: m.from,
+                        text: m.message,
+                        timestamp: m.timestamp,
+                    })
+                    .collect();
+                s.emit(Update::ChatHistory(friend, lines));
+            }
+        }
+        Command::AddFriend(id) => match s.logged_in_client() {
+            Ok(c) => match c.add_friend(id).await {
+                Ok(()) => s.emit(Update::Toast("Friend request sent.".into())),
+                Err(e) => s.emit(Update::Error(friendly(&e))),
+            },
+            Err(e) => s.emit(Update::Error(e)),
+        },
+        Command::RemoveFriend(id) => {
+            if let Ok(c) = s.logged_in_client() {
+                let _ = c.remove_friend(id);
+            }
+        }
+        Command::SaveSettings(settings) => {
+            if let Err(e) = settings.save(&s.dirs) {
+                s.emit(Update::Error(format!("Could not save settings: {e}")));
+            }
+            *s.settings.lock().expect("settings lock") = *settings;
+            refresh_installed(&s).await;
+        }
+    }
+}
+
+fn replace_login_task(s: &S, task: tokio::task::JoinHandle<()>) {
+    if let Some(old) = s.login_task.lock().expect("login lock").replace(task) {
+        old.abort();
+    }
+}
+
+fn now() -> u32 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as u32)
+        .unwrap_or_default()
+}
+
+/// Turns protocol errors into the messages Steam's own client shows.
+fn friendly(e: &SteamError) -> String {
+    match e {
+        SteamError::Auth(msg) => msg.clone(),
+        SteamError::Logon(EResult::InvalidPassword) | SteamError::Logon(EResult::AccessDenied) => {
+            "Your saved sign-in has expired. Please sign in again.".into()
+        }
+        SteamError::Logon(EResult::ServiceUnavailable | EResult::TryAnotherCM) => {
+            "Steam is currently unavailable. Please try again later.".into()
+        }
+        SteamError::Logon(EResult::RateLimitExceeded) => {
+            "Too many sign-in attempts. Please wait and try again.".into()
+        }
+        SteamError::Timeout => {
+            "Steam did not respond in time. Check your connection and try again.".into()
+        }
+        SteamError::Disconnected | SteamError::Io(_) | SteamError::WebSocket(_) => {
+            "Could not connect to Steam. Check your internet connection.".into()
+        }
+        other => other.to_string(),
+    }
+}
+
+async fn ensure_client(s: &S) -> Result<SteamClient, SteamError> {
+    if let Some(c) = s.client() {
+        return Ok(c);
+    }
+    s.emit(Update::Login(LoginStage::Working(
+        "Connecting to Steam…".into(),
+    )));
+    let c = SteamClient::connect().await?;
+    *s.client.lock().expect("client lock") = Some(c.clone());
+    Ok(c)
+}
+
+async fn login_password(
+    s: &S,
+    account: &str,
+    password: &str,
+    remember: bool,
+) -> Result<(), SteamError> {
+    s.user_logged_out
+        .store(false, std::sync::atomic::Ordering::Release);
+    let client = ensure_client(s).await?;
+    s.emit(Update::Login(LoginStage::Working("Signing in…".into())));
+    let guard = credentials::load_guard_data(account);
+    let session = AuthSession::with_credentials(&client, account, password, guard).await?;
+
+    let code = session
+        .confirmations
+        .iter()
+        .find(|c| c.needs_code())
+        .cloned();
+    let mobile = session
+        .confirmations
+        .contains(&Confirmation::DeviceConfirmation);
+    let email_link = session
+        .confirmations
+        .contains(&Confirmation::EmailConfirmation);
+    let trivially_done = session
+        .confirmations
+        .iter()
+        .any(|c| matches!(c, Confirmation::None | Confirmation::MachineToken));
+    if !trivially_done {
+        s.emit(Update::Login(LoginStage::Guard {
+            code,
+            mobile,
+            email_link,
+        }));
+    }
+    *s.auth.lock().await = Some((session, remember));
+    poll_until_done(s, false).await
+}
+
+async fn login_qr(s: &S) -> Result<(), SteamError> {
+    s.user_logged_out
+        .store(false, std::sync::atomic::Ordering::Release);
+    let client = ensure_client(s).await?;
+    let session = AuthSession::with_qr(&client).await?;
+    if let Some(url) = &session.challenge_url {
+        s.emit(Update::Login(LoginStage::Qr { url: url.clone() }));
+    }
+    *s.auth.lock().await = Some((session, true));
+    poll_until_done(s, true).await
+}
+
+async fn poll_until_done(s: &S, qr: bool) -> Result<(), SteamError> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+    loop {
+        let (tokens, remember, interval) = {
+            let mut guard = s.auth.lock().await;
+            let Some((session, remember)) = guard.as_mut() else {
+                return Ok(());
+            };
+            let before = session.challenge_url.clone();
+            let tokens = session.poll().await?;
+            if qr
+                && session.challenge_url != before
+                && let Some(url) = &session.challenge_url
+            {
+                s.emit(Update::Login(LoginStage::Qr { url: url.clone() }));
+            }
+            (tokens, *remember, session.interval())
+        };
+        if let Some(tokens) = tokens {
+            *s.auth.lock().await = None;
+            return finish_login(s, tokens, remember).await;
+        }
+        if tokio::time::Instant::now() > deadline {
+            *s.auth.lock().await = None;
+            return Err(SteamError::Auth(
+                "The sign-in request expired. Please try again.".into(),
+            ));
+        }
+        tokio::time::sleep(interval).await;
+    }
+}
+
+async fn finish_login(s: &S, tokens: Tokens, remember: bool) -> Result<(), SteamError> {
+    s.emit(Update::Login(LoginStage::Working("Logging in…".into())));
+    let client = ensure_client(s).await?;
+    let account = tokens.account_name.clone();
+    client
+        .logon(&LogonCredentials::RefreshToken {
+            account_name: account.clone(),
+            refresh_token: tokens.refresh_token.clone(),
+        })
+        .await?;
+    if let Some(guard) = &tokens.guard_data {
+        credentials::save_guard_data(&account, guard);
+    }
+    {
+        let mut settings = s.settings.lock().expect("settings lock");
+        settings.remember_account = remember;
+        settings.last_account = remember.then(|| account.clone());
+        let _ = settings.save(&s.dirs);
+    }
+    if remember && !credentials::save_refresh_token(&account, &tokens.refresh_token) {
+        s.emit(Update::Toast(
+            "No system keychain found: you will need to sign in again next time.".into(),
+        ));
+    }
+    *s.session_tokens.lock().expect("tokens lock") = Some((account.clone(), tokens.refresh_token));
+    on_logged_in(s, client, account).await;
+    Ok(())
+}
+
+async fn resume(s: &S, account: &str) {
+    s.user_logged_out
+        .store(false, std::sync::atomic::Ordering::Release);
+    let Some(token) = credentials::load_refresh_token(account) else {
+        s.emit(Update::Login(LoginStage::Idle));
+        return;
+    };
+    let expired =
+        stearmh_steam::auth::jwt_expiry(&token).is_some_and(|exp| exp <= u64::from(now()));
+    if expired {
+        credentials::delete_refresh_token(account);
+        s.emit(Update::LoginError(
+            "Your saved sign-in has expired. Please sign in again.".into(),
+        ));
+        return;
+    }
+    let result = async {
+        let client = ensure_client(s).await?;
+        s.emit(Update::Login(LoginStage::Working("Logging in…".into())));
+        client
+            .logon(&LogonCredentials::RefreshToken {
+                account_name: account.to_owned(),
+                refresh_token: token.clone(),
+            })
+            .await?;
+        Ok::<_, SteamError>(client)
+    }
+    .await;
+    match result {
+        Ok(client) => {
+            *s.session_tokens.lock().expect("tokens lock") = Some((account.to_owned(), token));
+            on_logged_in(s, client, account.to_owned()).await;
+        }
+        Err(e) => {
+            if matches!(
+                e,
+                SteamError::Logon(
+                    EResult::InvalidPassword
+                        | EResult::AccessDenied
+                        | EResult::Expired
+                        | EResult::Revoked
+                )
+            ) {
+                credentials::delete_refresh_token(account);
+            }
+            s.emit(Update::LoginError(friendly(&e)));
+        }
+    }
+}
+
+async fn on_logged_in(s: &S, client: SteamClient, account: String) {
+    info!(steam_id = %client.steam_id(), "logged in");
+    let _ = client.set_persona_state(EPersonaState::Online);
+    s.emit(Update::LoggedIn {
+        steam_id: client.steam_id(),
+        account,
+    });
+    tokio::spawn(event_loop(s.clone(), client.clone()));
+    let _ = client.request_personas(&[client.steam_id()]);
+    load_owned_games(s).await;
+    refresh_installed(s).await;
+    check_updates(s).await;
+}
+
+async fn event_loop(s: S, client: SteamClient) {
+    let mut events = client.events();
+    loop {
+        let event = match events.recv().await {
+            Ok(e) => e,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(_) => break,
+        };
+        match event {
+            Event::AccountInfo { persona_name, .. } => s.emit(Update::PersonaName(persona_name)),
+            Event::FriendsList {
+                incremental,
+                friends,
+            } => {
+                {
+                    let mut set = s.friends.lock().expect("friends lock");
+                    if !incremental {
+                        set.clear();
+                    }
+                    for (id, rel) in &friends {
+                        if *rel == EFriendRelationship::None {
+                            set.remove(id);
+                        } else {
+                            set.insert(*id);
+                        }
+                    }
+                }
+                let ids: Vec<SteamId> = friends
+                    .iter()
+                    .filter(|(id, _)| id.is_individual())
+                    .map(|(id, _)| *id)
+                    .collect();
+                let _ = client.request_personas(&ids);
+                s.emit(Update::Friends {
+                    incremental,
+                    friends,
+                });
+            }
+            Event::Personas(p) => s.emit(Update::Personas(p)),
+            Event::FriendMessage {
+                from,
+                kind,
+                message,
+                timestamp,
+                local_echo,
+            } => match kind {
+                EChatEntryType::ChatMsg if !local_echo => {
+                    s.emit(Update::Chat {
+                        friend: from,
+                        line: ChatLine {
+                            from,
+                            text: message,
+                            timestamp,
+                        },
+                    });
+                }
+                EChatEntryType::Typing => s.emit(Update::Typing(from)),
+                _ => {}
+            },
+            Event::LoggedOff { result } => {
+                warn!(%result, "logged off by server");
+                break;
+            }
+            Event::Disconnected { reason } => {
+                warn!(%reason, "disconnected");
+                break;
+            }
+            Event::Licenses(_) | Event::Notification { .. } => {}
+        }
+    }
+    reconnect(s).await;
+}
+
+/// Boxed so the `event_loop -> reconnect -> on_logged_in -> event_loop` cycle has a
+/// nameable `Send` type.
+fn reconnect(s: S) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(async move {
+        if s.user_logged_out.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let Some((account, token)) = s.session_tokens.lock().expect("tokens lock").clone() else {
+            return;
+        };
+        *s.client.lock().expect("client lock") = None;
+        let mut delay = Duration::from_secs(2);
+        for attempt in 1..=8 {
+            s.emit(Update::Disconnected {
+                reason: format!("Connection to Steam lost. Reconnecting (attempt {attempt})…"),
+                reconnecting: true,
+            });
+            tokio::time::sleep(delay).await;
+            if s.user_logged_out.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            let result = async {
+                let c = SteamClient::connect().await?;
+                c.logon(&LogonCredentials::RefreshToken {
+                    account_name: account.clone(),
+                    refresh_token: token.clone(),
+                })
+                .await?;
+                Ok::<_, SteamError>(c)
+            }
+            .await;
+            match result {
+                Ok(c) => {
+                    *s.client.lock().expect("client lock") = Some(c.clone());
+                    on_logged_in(&s, c, account).await;
+                    return;
+                }
+                Err(SteamError::Logon(
+                    EResult::InvalidPassword | EResult::AccessDenied | EResult::Revoked,
+                )) => break,
+                Err(e) => warn!(error = %e, "reconnect failed"),
+            }
+            delay = (delay * 2).min(Duration::from_secs(60));
+        }
+        s.emit(Update::Disconnected {
+            reason: "Could not reconnect to Steam. You are in offline mode.".into(),
+            reconnecting: false,
+        });
+    })
+}
+
+async fn load_owned_games(s: &S) {
+    let Ok(client) = s.logged_in_client() else {
+        return;
+    };
+    match client.owned_games(client.steam_id()).await {
+        Ok(games) => s.emit(Update::OwnedGames(games)),
+        Err(e) => s.emit(Update::Error(format!(
+            "Could not load your library: {}",
+            friendly(&e)
+        ))),
+    }
+}
+
+async fn refresh_installed(s: &S) {
+    let s2 = s.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let libs = s2.libraries();
+        (stearmh_library::scan(&libs), libs)
+    })
+    .await;
+    if let Ok((apps, libraries)) = result {
+        s.emit(Update::Installed { apps, libraries });
+    }
+}
+
+fn appinfo_cache_path(s: &S, app_id: u32) -> PathBuf {
+    s.dirs.cache.join("appinfo").join(format!("{app_id}.vdf"))
+}
+
+/// Fetches PICS info (and caches it on disk for offline launching).
+async fn app_info(s: &S, ids: &[u32]) -> HashMap<u32, KeyValues> {
+    let mut out = HashMap::new();
+    if let Ok(client) = s.logged_in_client() {
+        for chunk in ids.chunks(50) {
+            match client.app_info(chunk).await {
+                Ok(map) => {
+                    for (id, kv) in map {
+                        let path = appinfo_cache_path(s, id);
+                        if let Some(dir) = path.parent() {
+                            let _ = tokio::fs::create_dir_all(dir).await;
+                        }
+                        let mut root = KeyValues::new();
+                        root.push("appinfo", stearmh_vdf::Value::Object(kv.clone()));
+                        let _ = tokio::fs::write(path, root.to_text()).await;
+                        s.appinfo
+                            .lock()
+                            .expect("appinfo lock")
+                            .insert(id, kv.clone());
+                        out.insert(id, kv);
+                    }
+                }
+                Err(e) => warn!(error = %e, "app info request failed"),
+            }
+        }
+    }
+    for &id in ids {
+        if out.contains_key(&id) {
+            continue;
+        }
+        if let Some(kv) = s.appinfo.lock().expect("appinfo lock").get(&id).cloned() {
+            out.insert(id, kv);
+            continue;
+        }
+        if let Ok(text) = tokio::fs::read_to_string(appinfo_cache_path(s, id)).await
+            && let Ok(kv) = stearmh_vdf::parse_text(&text)
+            && let Some(app) = kv.obj("appinfo")
+        {
+            out.insert(id, app.clone());
+        }
+    }
+    out
+}
+
+async fn check_updates(s: &S) {
+    let s2 = s.clone();
+    let Ok(installed) =
+        tokio::task::spawn_blocking(move || stearmh_library::scan(&s2.libraries())).await
+    else {
+        return;
+    };
+    let ids: Vec<u32> = installed.keys().copied().collect();
+    if ids.is_empty() {
+        return;
+    }
+    let info = app_info(s, &ids).await;
+    let updates: HashSet<u32> = installed
+        .values()
+        .filter(|app| {
+            info.get(&app.app_id)
+                .and_then(|kv| kv.u64("depots/branches/public/buildid"))
+                .is_some_and(|build| build != app.build_id)
+        })
+        .map(|a| a.app_id)
+        .collect();
+    s.emit(Update::UpdatesAvailable(updates));
+}
+
+async fn install(s: &S, app_id: u32, library: Option<PathBuf>) {
+    let client = match s.logged_in_client() {
+        Ok(c) => c,
+        Err(e) => return s.emit(Update::Error(e)),
+    };
+    if s.downloads
+        .lock()
+        .expect("downloads lock")
+        .contains_key(&app_id)
+    {
+        return;
+    }
+    let token = CancelToken::default();
+    s.downloads
+        .lock()
+        .expect("downloads lock")
+        .insert(app_id, token.clone());
+
+    let result = async {
+        let info = app_info(s, &[app_id]).await;
+        let app = info
+            .get(&app_id)
+            .ok_or_else(|| "Steam returned no information for this app.".to_owned())?;
+        let plan = content::plan_from_appinfo(app_id, app, TargetOs::current(), "public")
+            .map_err(|e| e.to_string())?;
+        s.emit(Update::DownloadStarted {
+            app_id,
+            name: plan.name.clone(),
+        });
+
+        // Prefer the library that already holds the game, then the requested/default one.
+        let existing = stearmh_library::scan(&s.libraries()).remove(&app_id);
+        let lib = existing
+            .as_ref()
+            .map(|a| a.library.clone())
+            .or_else(|| library.map(LibraryFolder::new))
+            .unwrap_or_else(|| s.dirs.default_library());
+        let mut record = existing.unwrap_or_else(|| InstalledApp {
+            app_id,
+            name: plan.name.clone(),
+            install_dir: plan.install_dir.clone(),
+            library: lib.clone(),
+            size_on_disk: 0,
+            build_id: 0,
+            state_flags: 0,
+            last_updated: 0,
+            installed_depots: BTreeMap::new(),
+        });
+        record.state_flags =
+            stearmh_library::state::UPDATE_REQUIRED | stearmh_library::state::UPDATE_RUNNING;
+        stearmh_library::write_manifest(&record).map_err(|e| e.to_string())?;
+        refresh_installed(s).await;
+
+        let (tx, mut rx) = tokio::sync::watch::channel(Progress::default());
+        let fwd_s = s.clone();
+        let forwarder = tokio::spawn(async move {
+            while rx.changed().await.is_ok() {
+                let progress = rx.borrow_and_update().clone();
+                fwd_s.emit(Update::DownloadProgress { app_id, progress });
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+        let dest = record.path();
+        let manifests = content::install(&client, &plan, &dest, tx, token.clone()).await;
+        let _ = forwarder.await;
+        let manifests = match manifests {
+            Ok(m) => m,
+            Err(e) => {
+                record.state_flags =
+                    stearmh_library::state::UPDATE_REQUIRED | stearmh_library::state::UPDATE_PAUSED;
+                let _ = stearmh_library::write_manifest(&record);
+                return Err(if token.is_cancelled() {
+                    "Download paused.".to_owned()
+                } else {
+                    e.to_string()
+                });
+            }
+        };
+
+        record.installed_depots = manifests
+            .iter()
+            .map(|m| (m.depot_id, m.manifest_id))
+            .collect();
+        record.build_id = plan.build_id;
+        record.state_flags = stearmh_library::state::FULLY_INSTALLED;
+        record.last_updated = u64::from(now());
+        let path = record.path();
+        record.size_on_disk = tokio::task::spawn_blocking(move || stearmh_library::dir_size(&path))
+            .await
+            .unwrap_or(0);
+        stearmh_library::write_manifest(&record).map_err(|e| e.to_string())?;
+        Ok::<_, String>(())
+    }
+    .await;
+
+    s.downloads.lock().expect("downloads lock").remove(&app_id);
+    s.emit(Update::DownloadFinished {
+        app_id,
+        error: result.err(),
+    });
+    refresh_installed(s).await;
+    check_updates(s).await;
+}
+
+async fn uninstall(s: &S, app_id: u32) {
+    let s2 = s.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let apps = stearmh_library::scan(&s2.libraries());
+        match apps.get(&app_id) {
+            Some(app) => stearmh_library::uninstall(app).map_err(|e| e.to_string()),
+            None => Err("This game is not installed.".to_owned()),
+        }
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match result {
+        Ok(()) => s.emit(Update::Toast("Uninstalled.".into())),
+        Err(e) => s.emit(Update::Error(e)),
+    }
+    refresh_installed(s).await;
+}
+
+async fn launch(s: &S, app_id: u32) -> Result<(), String> {
+    let s2 = s.clone();
+    let installed = tokio::task::spawn_blocking(move || stearmh_library::scan(&s2.libraries()))
+        .await
+        .map_err(|e| e.to_string())?;
+    let app = installed
+        .get(&app_id)
+        .ok_or("This game is not installed.")?
+        .clone();
+    let info = app_info(s, &[app_id]).await;
+    let options = info
+        .get(&app_id)
+        .map(content::launch_options)
+        .unwrap_or_default();
+    let os = TargetOs::current().steam_name();
+    let option = options
+        .iter()
+        .filter(|o| {
+            o.os.as_deref()
+                .is_none_or(|l| l.split(',').any(|x| x.trim() == os))
+        })
+        .min_by_key(|o| {
+            if o.kind == "default" || o.kind == "none" {
+                0
+            } else {
+                1
+            }
+        })
+        .ok_or("No launch option is available for this platform.")?
+        .clone();
+    if !cfg!(windows) && option.executable.to_ascii_lowercase().ends_with(".exe") {
+        return Err("This game only runs on Windows. Compatibility-layer (Proton/Wine) launching is on the roadmap.".into());
+    }
+    let user_args = s
+        .settings
+        .lock()
+        .expect("settings lock")
+        .launch_options
+        .get(&app_id)
+        .cloned()
+        .unwrap_or_default();
+    let spec = stearmh_library::launch_spec(
+        &app.path(),
+        &option.executable,
+        &option.arguments,
+        &option.working_dir,
+        &user_args,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut child = stearmh_library::launch(&spec, app_id).map_err(|e| e.to_string())?;
+
+    if let Ok(c) = s.logged_in_client() {
+        let _ = c.set_games_played(&[app_id]);
+    }
+    s.emit(Update::GameRunning {
+        app_id,
+        running: true,
+    });
+    let s2 = s.clone();
+    let runtime = s.runtime.clone();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        runtime.spawn(async move {
+            if let Ok(c) = s2.logged_in_client() {
+                let _ = c.set_games_played(&[]);
+            }
+            s2.emit(Update::GameRunning {
+                app_id,
+                running: false,
+            });
+            load_owned_games(&s2).await;
+        });
+    });
+    Ok(())
+}

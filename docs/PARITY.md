@@ -1,0 +1,82 @@
+# Feature parity with the official Steam client
+
+The goal is full parity. This page tracks where STEArMh is today. Status:
+**Done** works end to end; **Partial** is usable but incomplete; **Planned**
+is not started.
+
+## Account
+
+| Feature | Status | Notes |
+| --- | --- | --- |
+| Password sign-in with Steam Guard (email, authenticator, mobile approval) | Done | |
+| QR sign-in | Done | |
+| Remember me / token refresh | Done | Refresh token kept in the OS keychain |
+| Multiple saved accounts / account switcher | Partial | Change Account signs out; no quick switcher yet |
+| Offline mode | Done | |
+| Steam Guard mobile authenticator (generate codes) | Planned | |
+| Family View / Steam Families | Planned | |
+
+## Store
+
+| Feature | Status | Notes |
+| --- | --- | --- |
+| Front page sections, search, app pages | Done | |
+| Add free games | Done | |
+| Purchasing, cart, wallet, gifting | Partial | Opens the Steam website for checkout |
+| Wishlist, follow, ignore | Planned | |
+| Discovery queue, recommendations | Planned | |
+| Reviews (read and write) | Planned | Summary count only |
+| DLC and bundle pages | Planned | |
+| Points Shop, Labs, News | Partial | Links open the website |
+
+## Library
+
+| Feature | Status | Notes |
+| --- | --- | --- |
+| Owned games, playtime, artwork | Done | |
+| Install, update, resume, verify, uninstall | Done | SteamPipe; Steam-compatible layout |
+| Multiple library folders | Partial | Reads the official client's folders; adding new folders comes from settings |
+| Launch native games | Done | Launch options, SteamAppId environment |
+| Launch Windows games on Linux/macOS (Proton/Wine) | Planned | |
+| Collections, dynamic collections, shelves | Partial | Home shelf; no collections editor |
+| Beta branches, DLC management | Planned | |
+| Download scheduling, bandwidth limit | Planned | |
+| Steam Cloud saves | Planned | |
+| Achievements and stats UI | Partial | Count shown on the store page |
+| Workshop subscriptions | Planned | |
+| Non-Steam games | Planned | |
+| Screenshots manager | Planned | |
+| Move install folder | Planned | |
+
+## Social
+
+| Feature | Status | Notes |
+| --- | --- | --- |
+| Friends list, presence, rich presence game | Done | |
+| Requests, add or remove friends | Done | |
+| One-to-one chat, history, typing indicator | Done | |
+| Group chats and chat rooms | Planned | |
+| Voice chat | Planned | |
+| Profile editing, badges, inventory, trading, market | Planned | Profile summary view only |
+| Notifications centre | Planned | |
+| Broadcasts | Planned | |
+
+## In-game and devices
+
+| Feature | Status | Notes |
+| --- | --- | --- |
+| Steam overlay | Planned | Needs injection into game processes; may stay out of scope |
+| Steamworks API for games (`steamclient` IPC) | Planned | Games that need a running Steam client will not start yet |
+| Big Picture mode | Planned | |
+| Remote Play / Remote Play Together | Planned | |
+| Steam Input | Planned | |
+| VR | Planned | |
+
+## Look and feel
+
+| Item | Status | Notes |
+| --- | --- | --- |
+| Colours, sizes and weights from Steam's stylesheets | Done | Taken from the live v7 store CSS |
+| Motiva Sans typeface | Partial | Used if present on the machine; otherwise bundled OFL Lato |
+| Steam iconography | Planned | Text labels for now; Valve's icons are not redistributable |
+| Localization | Planned | English UI; store content follows the settings language |

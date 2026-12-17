@@ -1,0 +1,35 @@
+[package]
+name = "stearmh-app"
+description = "STEArMh: a fast, native, open-source desktop client for the Steam network"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "stearmh"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes = "1.12.2"
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "glow", "wayland", "x11", "clipboard", "links"] }
+egui_extras = { version = "0.38.1", default-features = false, features = ["image"] }
+hex = "0.4.3"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+keyring = "4.2"
+open = "5.4.5"
+qrcode = { version = "0.15.0", default-features = false }
+sha1 = "0.11.0"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+stearmh-library = { version = "0.1.0", path = "../stearmh-library" }
+stearmh-steam = { version = "0.1.0", path = "../stearmh-steam" }
+stearmh-vdf = { version = "0.1.0", path = "../stearmh-vdf" }
+skrifa = { version = "0.49", default-features = false, features = ["std"] }
+directories = "6.0.0"

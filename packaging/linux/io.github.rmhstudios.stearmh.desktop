@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=STEArMh
+GenericName=Game Library
+Comment=Fast native client for the Steam network
+Exec=stearmh
+Terminal=false
+Categories=Game;
+StartupWMClass=io.github.rmhstudios.stearmh

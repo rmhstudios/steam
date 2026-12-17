@@ -1,0 +1,161 @@
+# Builds STEArMh for Windows, macOS and Linux on every commit to `main`
+# and publishes the binaries as a new GitHub Release.
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - name: linux-aarch64
+            os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: windows-aarch64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+          - name: macos-universal
+            os: macos-14
+            target: aarch64-apple-darwin
+            extra_target: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}${{ matrix.extra_target && format(',{0}', matrix.extra_target) || '' }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Run tests
+        if: matrix.name != 'windows-aarch64'
+        run: cargo test --workspace --locked --release
+
+      - name: Build
+        shell: bash
+        run: |
+          cargo build --release --locked -p stearmh-app --target ${{ matrix.target }}
+          if [ -n "${{ matrix.extra_target }}" ]; then
+            cargo build --release --locked -p stearmh-app --target ${{ matrix.extra_target }}
+          fi
+
+      - name: Package
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          NAME="stearmh-${VERSION}-${{ matrix.name }}"
+          mkdir -p dist "$NAME"
+          cp README.md LICENSE-MIT LICENSE-APACHE "$NAME/"
+          case "${{ matrix.name }}" in
+            windows-*)
+              cp "target/${{ matrix.target }}/release/stearmh.exe" "$NAME/"
+              7z a -tzip "dist/${NAME}.zip" "$NAME" > /dev/null
+              ;;
+            macos-*)
+              APP="$NAME/STEArMh.app"
+              mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+              lipo -create -output "$APP/Contents/MacOS/stearmh" \
+                "target/${{ matrix.target }}/release/stearmh" \
+                "target/${{ matrix.extra_target }}/release/stearmh"
+              sed "s/@VERSION@/${VERSION}/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
+              codesign --force --deep --sign - "$APP"
+              ditto -c -k --keepParent "$NAME" "dist/${NAME}.zip"
+              ;;
+            linux-*)
+              cp "target/${{ matrix.target }}/release/stearmh" "$NAME/"
+              cp packaging/linux/io.github.rmhstudios.stearmh.desktop "$NAME/"
+              tar -czf "dist/${NAME}.tar.gz" "$NAME"
+              ;;
+          esac
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum * | tee SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          SHORT="${GITHUB_SHA::7}"
+          TAG="v${VERSION}-build.${GITHUB_RUN_NUMBER}"
+          SUBJECT="$(git log -1 --format=%s "$GITHUB_SHA")"
+          {
+            echo "Automated build of \`${SHORT}\` from \`main\`."
+            echo
+            echo "**Commit:** ${SUBJECT}"
+            echo
+            echo "| Platform | Download |"
+            echo "|---|---|"
+            for f in dist/*; do
+              b="$(basename "$f")"
+              [ "$b" = "SHA256SUMS.txt" ] && continue
+              echo "| ${b#stearmh-${VERSION}-} | [${b}](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${b}) |"
+            done
+            echo
+            echo "Verify downloads with \`SHA256SUMS.txt\` or \`gh attestation verify <file> --repo ${GITHUB_REPOSITORY}\`."
+            echo
+            echo "_STEArMh is not affiliated with Valve Corporation. Steam is a trademark of Valve Corporation._"
+          } > notes.md
+          gh release create "$TAG" dist/* \
+            --target "$GITHUB_SHA" \
+            --title "STEArMh ${VERSION} (build ${GITHUB_RUN_NUMBER}, ${SHORT})" \
+            --notes-file notes.md \
+            --latest
