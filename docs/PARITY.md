@@ -66,7 +66,7 @@ is not started.
 | Feature | Status | Notes |
 | --- | --- | --- |
 | Steam overlay | Planned | Needs injection into game processes; may stay out of scope |
-| Steamworks API for games (`steamclient` IPC) | Planned | Games that need a running Steam client will not start yet |
+| Steamworks API for games (`steamclient` service) | Planned | STEArMh writes `steam_appid.txt` so games no longer relaunch through the official client. Games that need a running Steam client (achievements, multiplayer, Steam DRM) still need this service before they run standalone |
 | Big Picture mode | Planned | |
 | Remote Play / Remote Play Together | Planned | |
 | Steam Input | Planned | |

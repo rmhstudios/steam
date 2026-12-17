@@ -1038,8 +1038,22 @@ async fn launch(s: &S, app_id: u32) -> Result<(), String> {
     });
     let s2 = s.clone();
     let runtime = s.runtime.clone();
+    let started = std::time::Instant::now();
     std::thread::spawn(move || {
-        let _ = child.wait();
+        let status = child.wait();
+        // A Steamworks game that cannot reach a Steam client usually quits
+        // straight away, often with an error code. Say why instead of failing
+        // silently.
+        let quick_failure = started.elapsed() < std::time::Duration::from_secs(10)
+            && status.as_ref().is_ok_and(|st| !st.success());
+        if quick_failure {
+            s2.emit(Update::Error(
+                "The game closed right after starting. Games that use Steamworks features \
+                 (achievements, multiplayer, DRM) need a Steam client service, which \
+                 STEArMh does not provide yet. See docs/PARITY.md."
+                    .into(),
+            ));
+        }
         runtime.spawn(async move {
             if let Ok(c) = s2.logged_in_client() {
                 let _ = c.set_games_played(&[]);
