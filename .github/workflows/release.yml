@@ -99,12 +99,14 @@ jobs:
               mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
               cp "target/${{ matrix.target }}/release/stearmh" "$APP/Contents/MacOS/"
               sed "s/@VERSION@/${VERSION}/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
+              cp packaging/macos/STEArMh.icns "$APP/Contents/Resources/"
               codesign --force --deep --sign - "$APP"
               ditto -c -k --keepParent "$NAME" "dist/${NAME}.zip"
               ;;
             linux-*)
               cp "target/${{ matrix.target }}/release/stearmh" "$NAME/"
               cp packaging/linux/io.github.rmhstudios.stearmh.desktop "$NAME/"
+              cp packaging/icon/stearmh.svg "$NAME/io.github.rmhstudios.stearmh.svg"
               tar -czf "dist/${NAME}.tar.gz" "$NAME"
               ;;
           esac

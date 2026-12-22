@@ -115,6 +115,14 @@ once:
 xattr -dr com.apple.quarantine STEArMh.app
 ```
 
+On Linux, to add STEArMh and its icon to your app menu, put `stearmh` on your
+`PATH` and run this in the unpacked folder:
+
+```bash
+install -Dm644 -t ~/.local/share/applications io.github.rmhstudios.stearmh.desktop
+install -Dm644 -t ~/.local/share/icons/hicolor/scalable/apps io.github.rmhstudios.stearmh.svg
+```
+
 ## Building from source
 
 You need Rust 1.95 or newer. `protoc` is vendored, so nothing else is needed

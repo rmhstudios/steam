@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<rect x="0" y="0" width="1024" height="1024" rx="230" fill="#15181d"/>
+<g transform="translate(512 512) scale(2.95) translate(-2 2)">
+<g fill="#ffffff"><circle cx="32" cy="-32" r="84"/><circle cx="-76" cy="76" r="36"/><path d="M-10.49 -61.97L-97.25 61.01L-61.01 97.25L61.97 10.49Z"/></g>
+<g fill="#15181d"><circle cx="-76" cy="76" r="15"/><g transform="translate(32 -32)"><path transform="rotate(0)" d="M0 -8.58C-20.79 -25.81 -20.79 -49.92 0 -66C20.79 -49.92 20.79 -25.81 0 -8.58Z"/><path transform="rotate(60)" d="M0 -8.58C-20.79 -25.81 -20.79 -49.92 0 -66C20.79 -49.92 20.79 -25.81 0 -8.58Z"/><path transform="rotate(120)" d="M0 -8.58C-20.79 -25.81 -20.79 -49.92 0 -66C20.79 -49.92 20.79 -25.81 0 -8.58Z"/><path transform="rotate(180)" d="M0 -8.58C-20.79 -25.81 -20.79 -49.92 0 -66C20.79 -49.92 20.79 -25.81 0 -8.58Z"/><path transform="rotate(240)" d="M0 -8.58C-20.79 -25.81 -20.79 -49.92 0 -66C20.79 -49.92 20.79 -25.81 0 -8.58Z"/><path transform="rotate(300)" d="M0 -8.58C-20.79 -25.81 -20.79 -49.92 0 -66C20.79 -49.92 20.79 -25.81 0 -8.58Z"/></g></g>
+</g>
+</svg>

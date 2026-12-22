@@ -4,6 +4,7 @@ Name=STEArMh
 GenericName=Game Library
 Comment=Fast native client for the Steam network
 Exec=stearmh
+Icon=io.github.rmhstudios.stearmh
 Terminal=false
 Categories=Game;
 StartupWMClass=io.github.rmhstudios.stearmh

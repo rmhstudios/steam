@@ -50,6 +50,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("STEArMh")
             .with_app_id("io.github.rmhstudios.stearmh")
+            .with_icon(app_icon())
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([960.0, 600.0]),
         ..Default::default()
@@ -69,6 +70,16 @@ fn main() -> eframe::Result {
     result
 }
 
+/// The window, taskbar and Dock icon. The macOS one has the margin that Apple's
+/// icon grid asks for.
+fn app_icon() -> egui::IconData {
+    #[cfg(target_os = "macos")]
+    let png = include_bytes!("../assets/icon/stearmh-macos.png");
+    #[cfg(not(target_os = "macos"))]
+    let png = include_bytes!("../assets/icon/stearmh.png");
+    eframe::icon_data::from_png_bytes(png).expect("the built-in icon is a valid PNG")
+}
+
 /// On Linux the embedded store is an X11 child window, so the app runs on X11
 /// (XWayland under Wayland), as the official client does. `STEARMH_WAYLAND=1`
 /// keeps native Wayland; the store then uses STEArMh's built-in pages.
@@ -86,4 +97,18 @@ fn event_loop_hook() -> Option<eframe::EventLoopBuilderHook> {
 #[cfg(not(target_os = "linux"))]
 fn event_loop_hook() -> Option<eframe::EventLoopBuilderHook> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn app_icon_decodes() {
+        let icon = super::app_icon();
+        assert_eq!(icon.width, icon.height);
+        assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
+        // Rounded corners stay clear, the tile itself is solid.
+        assert_eq!(icon.rgba[3], 0);
+        let middle = ((icon.height / 2 * icon.width + icon.width / 2) * 4 + 3) as usize;
+        assert_eq!(icon.rgba[middle], 255);
+    }
 }
