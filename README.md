@@ -29,7 +29,9 @@ games that STEArMh downloads, and STEArMh recognises the official client's.
   (front page, search and app pages) is used instead.
 - **Library.** Your owned games with playtime and artwork, a filter, installed
   and not-installed views, and a game page with Play, Install, Update and
-  Resume. It also includes Properties (launch options, verify files, browse
+  Resume. Right-click a game to add it to your favorites or your own
+  collections. Games install into Steam's own library when there is one, or
+  where Steam would put it. The library also includes Properties (launch options, verify files, browse
   local files, uninstall) and other Steam library folders it finds.
 - **Downloads.** Parallel chunk downloads from SteamPipe. Every chunk is
   AES-decrypted, LZMA/Zstd-decompressed and SHA-1-verified. Downloads resume
@@ -37,9 +39,13 @@ games that STEArMh downloads, and STEArMh recognises the official client's.
 - **Friends & Chat.** Your friends list with presence and in-game status,
   friend requests, adding and removing friends, one-to-one chat with history
   and typing indicators, and your own online status and name.
-- **Community / Profile.** The real Steam Community (activity, Workshop,
-  discussions, guides, market, profiles) in the same embedded webview, with a
-  native fallback for friend activity and your profile summary.
+- **Community.** A native community home: the feed of screenshots, artwork,
+  videos, Workshop items, guides and reviews, popular hubs, and search for hubs
+  and people. Hubs, discussions, Workshop and the market open in the same
+  embedded webview as the store.
+- **Profile.** Native Steam profiles, yours and everyone's: showcases, comments,
+  badges, games, friends, groups, shared files, reviews and inventory. Editing,
+  trading and selling happen on Steam's own pages.
 - **Offline mode** with your installed games.
 
 See [docs/PARITY.md](docs/PARITY.md) for where STEArMh stands against the
@@ -54,6 +60,7 @@ remembered.
 | --- | --- |
 | **Steam** (default) | The current Steam client and store design (the "v7" store). Colours, sizes and weights are taken from Steam's public stylesheets. |
 | **RMH Studios** | After [rmhstudios.com](https://rmhstudios.com): warm paper with a dotted grid, floating white cards with soft shadows, pill buttons and a burnt-orange accent. |
+| **Apple Style** | After Apple's website: white and light grey, large rounded cards, pill buttons, blue links and soft shadows. |
 | **Frutiger Aero** | Windows 7-era glass: a sky backdrop with bubbles and a green hill, translucent panels, glossy buttons and a smoked-glass taskbar. |
 
 The embedded Steam pages follow the skin too: their backgrounds, links,
@@ -69,6 +76,7 @@ free fallback (all under the SIL Open Font License; see
 | --- | --- | --- |
 | Steam | Motiva Sans | Lato |
 | RMH Studios | PP Neue Montreal | Inter (subset to Latin, Greek and Cyrillic) |
+| Apple Style | SF Pro (included with macOS) | Inter |
 | Frutiger Aero | Segoe UI (included with Windows) | Selawik, Microsoft's open Segoe UI stand-in |
 
 At start-up a background thread looks for the preferred typefaces among your
@@ -132,9 +140,10 @@ The binary is `target/release/stearmh`.
 
 | Option | Effect |
 | --- | --- |
+| `<Steam address>` | Open this page, for example `stearmh https://steamcommunity.com/id/<name>`. `steam://openurl/` addresses work too |
 | `--offline` | Start without signing in, using installed games only |
 | `STEARMH_RENDERER=glow` | Use OpenGL instead of wgpu (for old GPUs or VMs) |
-| `STEARMH_SKIN=steam\|rmh\|aero` | Use a skin for this run without changing settings |
+| `STEARMH_SKIN=steam\|rmh\|aero\|apple` | Use a skin for this run without changing settings |
 | `STEARMH_FONT_DIR=/path` | A folder with Motiva Sans, PP Neue Montreal or Segoe UI font files |
 | `STEARMH_WAYLAND=1` | Linux: use native Wayland. The store and community then use the native pages |
 | `RUST_LOG=stearmh_app=debug,stearmh_steam=debug` | Verbose logging |

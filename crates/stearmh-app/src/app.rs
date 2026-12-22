@@ -7,12 +7,17 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align, Layout, Margin, RichText, Vec2};
 use stearmh_library::{Dirs, InstalledApp, LibraryFolder, Settings};
 use stearmh_steam::apps::OwnedGame;
+use stearmh_steam::community::{Card, Found, Hub};
 use stearmh_steam::content::Progress;
 use stearmh_steam::game::{Achievement, Branding, FriendsWhoPlay, NewsItem};
+use stearmh_steam::profile::{Comments, Item, Profile};
 use stearmh_steam::store::{AppDetails, ItemAssets, SearchItem, StoreFront};
 use stearmh_steam::{EFriendRelationship, EPersonaState, Persona, SteamId};
 
-use crate::backend::{self, BackendHandle, ChatLine, Command, GamePart, LoginStage, Update};
+use crate::backend::{
+    self, BackendHandle, ChatLine, Command, GamePart, LoginStage, ProfileReply, ProfileRequest,
+    Update,
+};
 use crate::links::{self, Target};
 use crate::webview::{self, WebPane};
 use crate::{images, theme, views};
@@ -43,20 +48,8 @@ pub enum LibraryPage {
     Collection(String),
 }
 
-/// The Community tab's own pages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum CommunitySection {
-    #[default]
-    All,
-    Screenshots,
-    Artwork,
-    Broadcasts,
-    Videos,
-    Workshop,
-    News,
-    Guides,
-    Reviews,
-}
+/// The community's tabs.
+pub use stearmh_steam::community::Section as CommunitySection;
 
 /// Part of a Steam profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -124,6 +117,62 @@ pub struct StoreUi {
     pub details: HashMap<u32, Result<Box<AppDetails>, String>>,
     pub featured_index: usize,
     pub screenshot_index: HashMap<u32, usize>,
+}
+
+/// The visited profiles and what has been loaded of them.
+#[derive(Default)]
+pub struct ProfileUi {
+    pub visited: HashMap<String, ProfileState>,
+}
+
+#[derive(Default)]
+pub struct ProfileState {
+    pub main: Option<Result<Box<Profile>, String>>,
+    /// Everything but the front page, by what was asked for.
+    pub parts: HashMap<ProfileRequest, Result<ProfileReply, String>>,
+    asked: HashSet<ProfileRequest>,
+    pub comments: Option<Comments>,
+    /// The comment being written, and whether it is being sent.
+    pub draft: String,
+    pub sending: bool,
+    pub filter: String,
+    pub games: GameSort,
+    pub recent_only: bool,
+    /// Page numbers per section.
+    pub pages: HashMap<ProfileSection, u32>,
+    pub inventory: InventoryUi,
+}
+
+#[derive(Default)]
+pub struct InventoryUi {
+    pub place: Option<(u32, String)>,
+    pub items: Vec<Item>,
+    pub total: u64,
+    pub next: Option<String>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub selected: Option<String>,
+}
+
+/// The community page's feed and searches.
+#[derive(Default)]
+pub struct CommunityUi {
+    /// The tab and order the cards belong to.
+    pub showing: Option<(CommunitySection, bool)>,
+    pub recent: bool,
+    pub cards: Vec<Card>,
+    pub page: u32,
+    pub loading: bool,
+    pub ended: bool,
+    pub error: Option<String>,
+    pub hubs: Option<Vec<Hub>>,
+    pub hubs_asked: bool,
+    pub hub_term: String,
+    pub hub_results: Option<(String, Result<Vec<Hub>, String>)>,
+    pub people_term: String,
+    pub people_results: Option<(String, Result<Vec<Found>, String>)>,
+    /// When a search was last typed in, to wait for a pause.
+    pub typed: Option<Instant>,
 }
 
 /// The order of the library's game grid.
@@ -240,6 +289,8 @@ pub struct StearmhApp {
     pub forward: Vec<Location>,
     pub store: StoreUi,
     pub library: LibraryUi,
+    pub profiles: ProfileUi,
+    pub community: CommunityUi,
     pub friends: FriendsUi,
     pub downloads: BTreeMap<u32, DownloadUi>,
     pub toasts: Vec<Toast>,
@@ -379,6 +430,8 @@ impl StearmhApp {
             forward: Vec::new(),
             store: StoreUi::default(),
             library: LibraryUi::default(),
+            profiles: ProfileUi::default(),
+            community: CommunityUi::default(),
             friends: FriendsUi::default(),
             downloads: BTreeMap::new(),
             toasts: Vec::new(),
@@ -441,6 +494,10 @@ impl StearmhApp {
 
     /// Shows a community web page in `tab`.
     pub fn open_web(&mut self, tab: Tab, url: &str) {
+        if !self.web.active() {
+            let _ = open::that_detached(url);
+            return;
+        }
         let mut loc = self.location.clone();
         loc.tab = tab;
         loc.web = Some(url.to_owned());
@@ -497,6 +554,22 @@ impl StearmhApp {
     /// Opens a profile page; `user` is `profiles/<SteamID>` or `id/<name>`,
     /// or `None` for the signed-in user.
     pub fn open_profile(&mut self, user: Option<String>, section: ProfileSection) {
+        // The activity feed is the one part only the site has.
+        if section == ProfileSection::Activity {
+            let user = user.clone().or_else(|| {
+                self.session
+                    .as_ref()
+                    .map(|s| format!("profiles/{}", s.steam_id.0))
+            });
+            if let Some(user) = user {
+                let path = views::profile::web_path(section);
+                self.open_web(
+                    Tab::Profile,
+                    &format!("https://steamcommunity.com/{user}/{path}"),
+                );
+                return;
+            }
+        }
         let mut loc = self.location.clone();
         loc.tab = Tab::Profile;
         loc.profile = ProfilePage { user, section };
@@ -512,6 +585,96 @@ impl StearmhApp {
     pub fn is_installed(&self, app_id: u32) -> bool {
         self.library.installed.contains_key(&app_id)
             || self.downloads.get(&app_id).is_some_and(|d| !d.finished)
+    }
+
+    /// Asks for part of a profile once. The front page comes first, since
+    /// it tells whose profile it is.
+    pub fn want_profile(&mut self, user: &str, req: ProfileRequest) {
+        let state = self.profiles.visited.entry(user.to_owned()).or_default();
+        let id = match (&state.main, &req) {
+            (_, ProfileRequest::Main) => stearmh_steam::SteamId::default(),
+            (Some(Ok(p)), _) => p.steam_id,
+            _ => return,
+        };
+        // Pages of comments and changes are asked for every time.
+        let again = matches!(
+            req,
+            ProfileRequest::Comments { .. }
+                | ProfileRequest::PostComment(_)
+                | ProfileRequest::DeleteComment(_)
+                | ProfileRequest::Items { .. }
+        );
+        if again || state.asked.insert(req.clone()) {
+            self.send(Command::Profile(user.to_owned(), id, req));
+        }
+    }
+
+    /// Forgets part of a profile so it is asked for again.
+    pub fn forget_profile(&mut self, user: &str) {
+        self.profiles.visited.remove(user);
+    }
+
+    fn profile_reply(
+        &mut self,
+        user: String,
+        req: ProfileRequest,
+        reply: Result<ProfileReply, String>,
+    ) {
+        let Some(state) = self.profiles.visited.get_mut(&user) else {
+            return;
+        };
+        let mut problem = None;
+        match (req, reply) {
+            (ProfileRequest::Main, Ok(ProfileReply::Main(p))) => {
+                state.comments.clone_from(&p.comments);
+                state.main = Some(Ok(p));
+            }
+            (ProfileRequest::Main, Err(e)) => state.main = Some(Err(e)),
+            (ProfileRequest::PostComment(_), r) => {
+                state.sending = false;
+                match r {
+                    Ok(ProfileReply::Comments(c)) => {
+                        state.draft.clear();
+                        state.comments = Some(c);
+                    }
+                    Err(e) => problem = Some(e),
+                    Ok(_) => {}
+                }
+            }
+            (
+                ProfileRequest::DeleteComment(_) | ProfileRequest::Comments { .. },
+                Ok(ProfileReply::Comments(c)),
+            ) => state.comments = Some(c),
+            (ProfileRequest::DeleteComment(_) | ProfileRequest::Comments { .. }, Err(e)) => {
+                problem = Some(e);
+            }
+            (
+                ProfileRequest::Items {
+                    app_id, context, ..
+                },
+                r,
+            ) => {
+                let inv = &mut state.inventory;
+                if inv.place == Some((app_id, context)) {
+                    inv.loading = false;
+                    match r {
+                        Ok(ProfileReply::Items(items)) => {
+                            inv.items.extend(items.list);
+                            inv.total = items.total;
+                            inv.next = items.next;
+                        }
+                        Err(e) => inv.error = Some(e),
+                        Ok(_) => {}
+                    }
+                }
+            }
+            (req, r) => {
+                state.parts.insert(req, r);
+            }
+        }
+        if let Some(e) = problem {
+            self.toast(e, true);
+        }
     }
 
     /// Starts loading a game page's details on the first visit.
@@ -642,6 +805,8 @@ impl StearmhApp {
                         pane.sign_in(steam_id.0, &access_token);
                     }
                     self.web.session = Some((steam_id.0, access_token));
+                    // Signed in, pages show more than they did before.
+                    self.profiles.visited.clear();
                 }
                 Update::LoggedOut => {
                     self.web.session = None;
@@ -653,6 +818,7 @@ impl StearmhApp {
                     self.library.owned.clear();
                     self.library.owned_loaded = false;
                     self.friends = FriendsUi::default();
+                    self.profiles = ProfileUi::default();
                     self.login.stage = LoginStage::Idle;
                 }
                 Update::Toast(t) => self.toast(t, false),
@@ -666,6 +832,40 @@ impl StearmhApp {
                     self.settings.remember_account = remember;
                     self.settings.last_account = account;
                 }
+                Update::Profile(user, req, reply) => self.profile_reply(user, req, reply),
+                Update::Feed {
+                    section,
+                    recent,
+                    page,
+                    result,
+                } => {
+                    let c = &mut self.community;
+                    if c.showing == Some((section, recent)) && page == c.page + 1 {
+                        c.loading = false;
+                        c.page = page;
+                        match result {
+                            Ok(feed) => {
+                                c.ended = feed.cards.is_empty();
+                                c.error = None;
+                                // Popular items move between pages.
+                                for card in feed.cards {
+                                    let seen = card.url.is_some()
+                                        && c.cards.iter().any(|o| o.url == card.url);
+                                    if !seen {
+                                        c.cards.push(card);
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                c.page -= 1;
+                                c.error = Some(e);
+                            }
+                        }
+                    }
+                }
+                Update::Hubs(hubs) => self.community.hubs = Some(hubs),
+                Update::HubResults(term, r) => self.community.hub_results = Some((term, r)),
+                Update::PeopleResults(term, r) => self.community.people_results = Some((term, r)),
                 Update::Game(app_id, part) => {
                     let page = self.library.pages.entry(app_id).or_default();
                     match part {
@@ -1196,7 +1396,7 @@ impl eframe::App for StearmhApp {
                 Tab::Store => views::store::show(self, ui),
                 Tab::Library => views::library::show(self, ui),
                 Tab::Community => views::community::show(self, ui),
-                Tab::Profile => views::community::profile(self, ui),
+                Tab::Profile => views::profile::show(self, ui),
                 Tab::Downloads => views::downloads::show(self, ui),
             });
         }

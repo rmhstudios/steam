@@ -17,7 +17,7 @@ workspace = true
 
 [dependencies]
 bytes = "1.12.2"
-eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "glow", "wayland", "x11", "clipboard", "links"] }
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "glow", "wayland", "x11", "clipboard", "links", "system_fonts"] }
 egui_extras = { version = "0.38.1", default-features = false, features = ["image", "gif"] }
 hex = "0.4.3"
 image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }

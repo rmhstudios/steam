@@ -11,8 +11,12 @@ use eframe::egui;
 use stearmh_library::{Dirs, InstalledApp, LibraryFolder, Settings};
 use stearmh_steam::apps::OwnedGame;
 use stearmh_steam::auth::{AuthSession, Confirmation, Tokens};
+use stearmh_steam::community::{Community, Feed, Found, Hub, Section};
 use stearmh_steam::content::{self, CancelToken, Progress, TargetOs};
 use stearmh_steam::game::{self, Achievement, Branding, FriendsWhoPlay, NewsItem};
+use stearmh_steam::profile::{
+    self, BadgesPage, Comments, Files, GroupCard, InventoryApp, Items, Person, Profile, Review,
+};
 use stearmh_steam::store::{self, AppDetails, SearchItem, StoreFront, StoreLocale};
 use stearmh_steam::{
     EChatEntryType, EFriendRelationship, EPersonaState, EResult, Error as SteamError, Event,
@@ -71,6 +75,17 @@ pub enum Command {
     SaveSettings(Box<Settings>),
     /// Look up artwork file names for these apps.
     LoadAssets(Vec<u32>),
+    /// Load or change part of a profile: whose (`profiles/<id>` or
+    /// `id/<name>`), their SteamID once known, and what.
+    Profile(String, SteamId, ProfileRequest),
+    LoadFeed {
+        section: Section,
+        recent: bool,
+        page: u32,
+    },
+    LoadHubs,
+    SearchHubs(String),
+    SearchPeople(String),
     /// Load what a library game page shows: news, achievements, friends.
     LoadGame(u32),
 }
@@ -121,6 +136,16 @@ pub enum Update {
     },
     /// Artwork file names for apps, from the store.
     Assets(HashMap<u32, store::ItemAssets>),
+    Profile(String, ProfileRequest, Result<ProfileReply, String>),
+    Feed {
+        section: Section,
+        recent: bool,
+        page: u32,
+        result: Result<Feed, String>,
+    },
+    Hubs(Vec<Hub>),
+    HubResults(String, Result<Vec<Hub>, String>),
+    PeopleResults(String, Result<Vec<Found>, String>),
     /// Part of a library game page.
     Game(u32, GamePart),
     /// Session ended. `reconnecting` means STEArMh is trying to restore it.
@@ -169,6 +194,55 @@ pub enum Update {
     },
 }
 
+/// Something a profile page needs.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ProfileRequest {
+    Main,
+    Games,
+    Friends,
+    Groups,
+    Badges(u32),
+    Files(FileKind, u32),
+    Reviews(u32),
+    Inventory,
+    Items {
+        app_id: u32,
+        context: String,
+        from: Option<String>,
+    },
+    Comments {
+        start: u64,
+        count: u32,
+    },
+    Aliases,
+    PostComment(String),
+    DeleteComment(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FileKind {
+    Screenshots,
+    Artwork,
+    Videos,
+    Workshop,
+    Guides,
+}
+
+#[derive(Debug)]
+pub enum ProfileReply {
+    Main(Box<Profile>),
+    Games(Vec<OwnedGame>),
+    Friends(Vec<Person>),
+    Groups(Vec<GroupCard>),
+    Badges(BadgesPage),
+    Files(Files),
+    Reviews(Vec<Review>, u32),
+    Inventory(Vec<InventoryApp>),
+    Items(Items),
+    Comments(Comments),
+    Aliases(Vec<(String, String)>),
+}
+
 /// The parts of a library game page, which arrive separately.
 #[derive(Debug)]
 pub enum GamePart {
@@ -204,6 +278,8 @@ struct Shared {
     user_logged_out: std::sync::atomic::AtomicBool,
     downloads: Mutex<HashMap<u32, CancelToken>>,
     appinfo: Mutex<HashMap<u32, KeyValues>>,
+    /// The signed-in community site, once there is a web token.
+    community: Mutex<Option<Community>>,
     friends: Mutex<HashSet<SteamId>>,
 }
 
@@ -267,6 +343,7 @@ pub fn spawn(
         auth: tokio::sync::Mutex::new(None),
         login_task: Mutex::new(None),
         session_tokens: Mutex::new(None),
+        community: Mutex::new(None),
         user_logged_out: std::sync::atomic::AtomicBool::new(false),
         downloads: Mutex::new(HashMap::new()),
         appinfo: Mutex::new(HashMap::new()),
@@ -343,6 +420,7 @@ async fn handle(s: S, cmd: Command) {
             {
                 credentials::delete_refresh_token(&account);
             }
+            *s.community.lock().expect("community lock") = None;
             s.emit(Update::LoggedOut);
         }
         Command::WebSession => {
@@ -350,10 +428,16 @@ async fn handle(s: S, cmd: Command) {
             if let (Ok(client), Some((_, refresh))) = (s.logged_in_client(), tokens) {
                 let steam_id = client.steam_id();
                 match stearmh_steam::auth::web_access_token(&client, &refresh, steam_id).await {
-                    Ok(access_token) => s.emit(Update::WebSession {
-                        steam_id,
-                        access_token,
-                    }),
+                    Ok(access_token) => {
+                        match Community::new(Some((steam_id, access_token.clone()))) {
+                            Ok(c) => *s.community.lock().expect("community lock") = Some(c),
+                            Err(e) => tracing::warn!("community sign-in failed: {e}"),
+                        }
+                        s.emit(Update::WebSession {
+                            steam_id,
+                            access_token,
+                        });
+                    }
                     Err(e) => tracing::warn!("web sign-in failed: {e}"),
                 }
             }
@@ -450,6 +534,50 @@ async fn handle(s: S, cmd: Command) {
         }
         Command::LoadAssets(ids) => load_assets(&s, ids).await,
         Command::LoadGame(app_id) => load_game(&s, app_id).await,
+        Command::Profile(user, id, req) => {
+            let r = load_profile(&s, &user, id, req.clone())
+                .await
+                .map_err(|e| friendly(&e));
+            s.emit(Update::Profile(user, req, r));
+        }
+        Command::LoadFeed {
+            section,
+            recent,
+            page,
+        } => {
+            let result = match community(&s) {
+                Ok(c) => c.feed(section, recent, page).await,
+                Err(e) => Err(e),
+            };
+            s.emit(Update::Feed {
+                section,
+                recent,
+                page,
+                result: result.map_err(|e| friendly(&e)),
+            });
+        }
+        Command::LoadHubs => {
+            // The page is fine without this list.
+            if let Ok(c) = community(&s)
+                && let Ok(hubs) = c.popular_hubs().await
+            {
+                s.emit(Update::Hubs(hubs));
+            }
+        }
+        Command::SearchHubs(term) => {
+            let r = match community(&s) {
+                Ok(c) => c.search_hubs(&term).await,
+                Err(e) => Err(e),
+            };
+            s.emit(Update::HubResults(term, r.map_err(|e| friendly(&e))));
+        }
+        Command::SearchPeople(term) => {
+            let r = match community(&s) {
+                Ok(c) => c.search_people(&term).await,
+                Err(e) => Err(e),
+            };
+            s.emit(Update::PeopleResults(term, r.map_err(|e| friendly(&e))));
+        }
         Command::SaveSettings(settings) => {
             if let Err(e) = settings.save(&s.dirs) {
                 s.emit(Update::Error(format!("Could not save settings: {e}")));
@@ -874,6 +1002,97 @@ async fn load_assets(s: &S, ids: Vec<u32>) {
         let _ = tokio::fs::create_dir_all(&s.dirs.cache).await;
         let _ = tokio::fs::write(&path, json).await;
     }
+}
+
+/// The community site, signed in when possible.
+fn community(s: &S) -> Result<Community, SteamError> {
+    match s.community.lock().expect("community lock").clone() {
+        Some(c) => Ok(c),
+        None => Community::new(None),
+    }
+}
+
+async fn load_profile(
+    s: &S,
+    user: &str,
+    id: SteamId,
+    req: ProfileRequest,
+) -> Result<ProfileReply, SteamError> {
+    let c = community(s)?;
+    let paged = |n: u32| n.to_string();
+    Ok(match req {
+        ProfileRequest::Main => {
+            let html = c.profile_page(user, "", &[]).await?;
+            ProfileReply::Main(Box::new(profile::parse(&html)?))
+        }
+        ProfileRequest::Games => {
+            let client = s.logged_in_client().map_err(SteamError::Community)?;
+            ProfileReply::Games(client.owned_games(id).await?)
+        }
+        ProfileRequest::Friends => {
+            let html = c.profile_page(user, "friends/", &[]).await?;
+            ProfileReply::Friends(profile::parse_friends(&html)?)
+        }
+        ProfileRequest::Groups => {
+            let html = c.profile_page(user, "groups/", &[]).await?;
+            ProfileReply::Groups(profile::parse_groups(&html)?)
+        }
+        ProfileRequest::Badges(page) => {
+            let html = c
+                .profile_page(user, "badges/", &[("p", &paged(page))])
+                .await?;
+            ProfileReply::Badges(profile::parse_badges(&html)?)
+        }
+        ProfileRequest::Files(kind, page) => {
+            let page = paged(page);
+            let mut query = vec![("p", page.as_str())];
+            let section = match kind {
+                FileKind::Screenshots => "screenshots/",
+                FileKind::Artwork => "images/",
+                FileKind::Videos => "videos/",
+                FileKind::Workshop => "myworkshopfiles/",
+                FileKind::Guides => {
+                    query.push(("section", "guides"));
+                    "myworkshopfiles/"
+                }
+            };
+            match kind {
+                FileKind::Screenshots | FileKind::Artwork => {
+                    query.extend([("sort", "newestfirst"), ("view", "imagewall")]);
+                }
+                FileKind::Workshop => query.push(("numperpage", "30")),
+                _ => {}
+            }
+            let html = c.profile_page(user, section, &query).await?;
+            ProfileReply::Files(profile::parse_files(&html)?)
+        }
+        ProfileRequest::Reviews(page) => {
+            let html = c
+                .profile_page(user, "recommended/", &[("p", &paged(page))])
+                .await?;
+            let (list, pages) = profile::parse_reviews(&html)?;
+            ProfileReply::Reviews(list, pages)
+        }
+        ProfileRequest::Inventory => {
+            let html = c.profile_page(user, "inventory/", &[]).await?;
+            ProfileReply::Inventory(profile::parse_inventory_apps(&html)?)
+        }
+        ProfileRequest::Items {
+            app_id,
+            context,
+            from,
+        } => ProfileReply::Items(c.items(id, app_id, &context, from.as_deref()).await?),
+        ProfileRequest::Comments { start, count } => {
+            ProfileReply::Comments(c.comments(id, start, count).await?)
+        }
+        ProfileRequest::Aliases => ProfileReply::Aliases(c.aliases(user).await?),
+        ProfileRequest::PostComment(text) => {
+            ProfileReply::Comments(c.post_comment(id, &text).await?)
+        }
+        ProfileRequest::DeleteComment(gid) => {
+            ProfileReply::Comments(c.delete_comment(id, &gid).await?)
+        }
+    })
 }
 
 /// Loads the parts of a game page side by side, each shown as it arrives.

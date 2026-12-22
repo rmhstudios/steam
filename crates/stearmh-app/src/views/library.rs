@@ -593,7 +593,14 @@ pub enum Fit {
 /// Paints the first of `urls` that exists; returns whether anything was
 /// drawn. A picture fades in when it arrives, and the next address is only
 /// tried once the one before it has failed.
-pub fn paint_art(ui: &Ui, urls: &[String], rect: Rect, radius: u8, fit: Fit) -> bool {
+pub fn paint_art(
+    ui: &Ui,
+    urls: &[String],
+    rect: Rect,
+    radius: impl Into<egui::CornerRadius>,
+    fit: Fit,
+) -> bool {
+    let radius = radius.into();
     for url in urls {
         let image = egui::Image::new(url.as_str());
         let fade = egui::Id::unique(("art", url));

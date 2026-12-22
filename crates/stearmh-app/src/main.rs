@@ -38,6 +38,11 @@ fn main() -> eframe::Result {
         _ => eframe::Renderer::Wgpu,
     };
     let offline = std::env::args().any(|a| a == "--offline");
+    // `stearmh <Steam address>` opens that page.
+    let page = std::env::args()
+        .skip(1)
+        .map(|a| a.trim_start_matches("steam://openurl/").to_owned())
+        .find(|a| links::target(a).is_some());
 
     let options = eframe::NativeOptions {
         renderer,
@@ -52,7 +57,13 @@ fn main() -> eframe::Result {
     let result = eframe::run_native(
         "STEArMh",
         options,
-        Box::new(move |cc| Ok(Box::new(app::StearmhApp::new(cc, handle, offline)))),
+        Box::new(move |cc| {
+            let mut app = app::StearmhApp::new(cc, handle, offline);
+            if let Some(url) = page {
+                app.open_url(&cc.egui_ctx, &url);
+            }
+            Ok(Box::new(app))
+        }),
     );
     runtime.shutdown_timeout(std::time::Duration::from_secs(2));
     result

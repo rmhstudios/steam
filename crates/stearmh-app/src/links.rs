@@ -64,7 +64,8 @@ fn profile_section(
     let Some(part) = part else {
         return Some(ProfileSection::Main);
     };
-    if query.is_some_and(|q| q.contains("tab=followedgames") || q.contains("tab=wishlist")) {
+    let filtered = ["tab=followedgames", "tab=wishlist", "appid="];
+    if query.is_some_and(|q| filtered.iter().any(|f| q.contains(f))) {
         return None;
     }
     Some(match part {

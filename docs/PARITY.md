@@ -35,15 +35,17 @@ is not started.
 | Feature | Status | Notes |
 | --- | --- | --- |
 | Owned games, playtime, artwork | Done | |
-| Install, update, resume, verify, uninstall | Done | SteamPipe; Steam-compatible layout |
+| Install, update, resume, verify, uninstall | Done | SteamPipe; Steam-compatible layout; installs into Steam's own library by default |
 | Multiple library folders | Partial | Reads the official client's folders; adding new folders comes from settings |
 | Launch native games | Done | Launch options, SteamAppId environment |
 | Launch Windows games on Linux/macOS (Proton/Wine) | Planned | |
-| Collections, dynamic collections, shelves | Partial | Home shelf; no collections editor |
+| Game pages | Partial | Hero art, play bar, achievements, friends who play, news and links, laid out like Steam's; no DLC, screenshots or trading card sections yet |
+| Favorites, collections, hidden games | Partial | Right-click a game; kept on this computer, not synced with Steam. No dynamic collections |
+| Right-click menus | Done | Games, friends, profiles |
 | Beta branches, DLC management | Planned | |
 | Download scheduling, bandwidth limit | Planned | |
 | Steam Cloud saves | Planned | |
-| Achievements and stats UI | Partial | Count shown on the store page |
+| Achievements and stats UI | Partial | Progress on the game page |
 | Workshop browsing and subscribing | Partial | Embedded Workshop pages; subscribed items are not downloaded yet |
 | Non-Steam games | Planned | |
 | Screenshots manager | Planned | |
@@ -58,8 +60,10 @@ is not started.
 | One-to-one chat, history, typing indicator | Done | |
 | Group chats and chat rooms | Planned | |
 | Voice chat | Planned | |
-| Profiles, badges, inventory, trading, market, discussions, guides | Done | Embedded Steam Community |
-| Profile editing | Done | Embedded Steam Community |
+| Community home (feed by type, popular hubs, hub and people search) | Done | Native |
+| Profiles: header, showcases, comments, friends, groups, badges, games, screenshots, artwork, videos, Workshop items, guides, reviews, inventory | Done | Native |
+| Game hubs, single screenshots and guides, discussions, Workshop, trading, market | Done | Embedded Steam Community |
+| Activity feed, profile editing | Done | Embedded Steam Community |
 | Notifications centre | Planned | |
 | Broadcasts | Planned | |
 
@@ -80,6 +84,8 @@ is not started.
 | --- | --- | --- |
 | Colours, sizes and weights from Steam's stylesheets | Done | Taken from the live v7 store CSS |
 | Motiva Sans typeface | Partial | Used if a licensed copy is installed; otherwise bundled OFL Lato. Steam's own copy is encrypted and is not unpacked |
-| Skins (beyond the official client) | Done | Steam, RMH Studios and Frutiger Aero, switchable live; web pages retinted to match |
-| Steam iconography | Planned | Text labels for now; Valve's icons are not redistributable |
+| Skins (beyond the official client) | Done | Steam, RMH Studios, Frutiger Aero and Apple Style, switchable live; web pages retinted to match |
+| Menus, dropdowns and page transitions | Done | Short and per skin; can be turned off |
+| Icons | Done | Drawn by STEArMh; Valve's icons are not redistributable |
+| Text in every script | Done | Uses the system's fonts for scripts the skin's font lacks |
 | Localization | Planned | English UI; store content follows the settings language |

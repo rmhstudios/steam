@@ -16,15 +16,11 @@ pub enum Icon {
     Gear,
     Heart,
     HeartFilled,
-    Star,
-    StarFilled,
     Plus,
     Play,
     Download,
-    Pause,
     Close,
     People,
-    Search,
     Grid,
     Trophy,
     Clock,
@@ -32,7 +28,6 @@ pub enum Icon {
     ThumbUp,
     ThumbDown,
     Comment,
-    Lock,
     Info,
     Folder,
 }
@@ -100,19 +95,6 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 closed(pts);
             }
         }
-        Icon::Star | Icon::StarFilled => {
-            let pts: Vec<Pos2> = (0..10)
-                .map(|i| {
-                    let r = if i % 2 == 0 { 6.8 } else { 2.9 };
-                    let (sin, cos) = (i as f32 * PI / 5.0 - PI / 2.0).sin_cos();
-                    at(8.0 + cos * r, 8.4 + sin * r)
-                })
-                .collect();
-            if icon == Icon::StarFilled {
-                fan(painter, at(8.0, 8.4), &pts, color);
-            }
-            closed(pts);
-        }
         Icon::Plus => {
             line(vec![at(8.0, 2.5), at(8.0, 13.5)]);
             line(vec![at(2.5, 8.0), at(13.5, 8.0)]);
@@ -122,20 +104,6 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(vec![at(12.5, 3.5), at(3.5, 12.5)]);
         }
         Icon::Play => fill(vec![at(3.5, 2.0), at(14.0, 8.0), at(3.5, 14.0)]),
-        Icon::Pause => {
-            fill(vec![
-                at(3.5, 2.5),
-                at(6.7, 2.5),
-                at(6.7, 13.5),
-                at(3.5, 13.5),
-            ]);
-            fill(vec![
-                at(9.3, 2.5),
-                at(12.5, 2.5),
-                at(12.5, 13.5),
-                at(9.3, 13.5),
-            ]);
-        }
         Icon::Download => {
             line(vec![at(8.0, 1.5), at(8.0, 10.5)]);
             line(vec![at(4.0, 6.8), at(8.0, 10.8), at(12.0, 6.8)]);
@@ -146,10 +114,6 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.circle_filled(at(11.4, 6.0), 2.0 * u, color);
             dome(painter, at(5.8, 13.6), 4.8 * u, 4.8 * u, color);
             dome(painter, at(11.8, 13.6), 3.6 * u, 4.4 * u, color);
-        }
-        Icon::Search => {
-            painter.circle_stroke(at(6.8, 6.8), 4.4 * u, stroke);
-            line(vec![at(10.1, 10.1), at(14.0, 14.0)]);
         }
         Icon::Grid => {
             for (x, y) in [(2.0, 2.0), (9.0, 2.0), (2.0, 9.0), (9.0, 9.0)] {
@@ -216,21 +180,6 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 at(2.0, 11.0),
             ]);
             fill(vec![at(4.0, 10.6), at(8.2, 10.6), at(4.0, 14.6)]);
-        }
-        Icon::Lock => {
-            fill(vec![
-                at(3.2, 7.2),
-                at(12.8, 7.2),
-                at(12.8, 14.0),
-                at(3.2, 14.0),
-            ]);
-            let arc = (0..=12)
-                .map(|i| {
-                    let (sin, cos) = (PI + i as f32 / 12.0 * PI).sin_cos();
-                    at(8.0 + cos * 3.2, 5.4 + sin * 3.2)
-                })
-                .chain([at(11.2, 7.4)]);
-            line([at(4.8, 7.4)].into_iter().chain(arc).collect());
         }
         Icon::Info => {
             painter.circle_stroke(at(8.0, 8.0), 6.2 * u, stroke);
