@@ -17,6 +17,7 @@ pub mod content;
 pub mod directory;
 pub mod enums;
 pub mod friends;
+pub mod game;
 pub mod net;
 pub mod packet;
 pub mod steamid;

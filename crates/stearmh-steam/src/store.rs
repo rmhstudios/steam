@@ -2,7 +2,9 @@
 //!
 //! These endpoints are unauthenticated and are what the store's own pages use.
 
-use serde::Deserialize;
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
 
 use crate::{Error, net};
 
@@ -410,6 +412,113 @@ pub fn html_to_text(html: &str) -> String {
     collapsed.trim().to_owned()
 }
 
+/// How many apps [`item_assets`] accepts per call.
+pub const ASSET_BATCH: usize = 80;
+
+/// Artwork URLs for one app.
+///
+/// Older games keep artwork at a fixed path (`<appid>/library_600x900.jpg`),
+/// but anything published since late 2024 has a content hash in the path, so
+/// the store must be asked for the real file names.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemAssets {
+    pub portrait: Option<String>,
+    pub hero: Option<String>,
+    pub header: Option<String>,
+    pub small: Option<String>,
+}
+
+impl ItemAssets {
+    pub fn map_from_json(bytes: &[u8]) -> Option<HashMap<u32, Self>> {
+        serde_json::from_slice(bytes).ok()
+    }
+    pub fn map_to_json(map: &HashMap<u32, Self>) -> Option<Vec<u8>> {
+        serde_json::to_vec(map).ok()
+    }
+}
+
+#[derive(Deserialize)]
+struct RawAssets {
+    asset_url_format: String,
+    library_capsule: Option<String>,
+    library_hero: Option<String>,
+    header: Option<String>,
+    small_capsule: Option<String>,
+}
+
+impl From<RawAssets> for ItemAssets {
+    fn from(raw: RawAssets) -> Self {
+        let url = |file: Option<String>| {
+            file.filter(|f| !f.is_empty()).map(|f| {
+                format!(
+                    "https://shared.steamstatic.com/store_item_assets/{}",
+                    raw.asset_url_format.replace("${FILENAME}", &f)
+                )
+            })
+        };
+        Self {
+            portrait: url(raw.library_capsule),
+            hero: url(raw.library_hero),
+            header: url(raw.header),
+            small: url(raw.small_capsule),
+        }
+    }
+}
+
+fn parse_item_assets(body: &[u8], asked: &[u32]) -> Result<HashMap<u32, ItemAssets>, Error> {
+    #[derive(Deserialize)]
+    struct Item {
+        #[serde(default)]
+        appid: u32,
+        assets: Option<RawAssets>,
+    }
+    #[derive(Deserialize, Default)]
+    struct Items {
+        #[serde(default)]
+        store_items: Vec<Item>,
+    }
+    #[derive(Deserialize)]
+    struct Reply {
+        #[serde(default)]
+        response: Items,
+    }
+    let reply: Reply =
+        serde_json::from_slice(body).map_err(|e| Error::Protocol(format!("store items: {e}")))?;
+    // Apps the store does not list (tools, delisted games) get an empty entry
+    // so they are not asked for again.
+    let mut out: HashMap<u32, ItemAssets> = asked
+        .iter()
+        .map(|id| (*id, ItemAssets::default()))
+        .collect();
+    for item in reply.response.store_items {
+        if let Some(assets) = item.assets {
+            out.insert(item.appid, assets.into());
+        }
+    }
+    Ok(out)
+}
+
+/// Looks up artwork for up to [`ASSET_BATCH`] apps.
+pub async fn item_assets(
+    ids: &[u32],
+    locale: &StoreLocale,
+) -> Result<HashMap<u32, ItemAssets>, Error> {
+    let input = serde_json::json!({
+        "ids": ids.iter().map(|id| serde_json::json!({ "appid": id })).collect::<Vec<_>>(),
+        "context": { "language": locale.language, "country_code": locale.country },
+        "data_request": { "include_assets": true },
+    });
+    let body = net::http_client()?
+        .get("https://api.steampowered.com/IStoreBrowseService/GetItems/v1/")
+        .query(&[("input_json", input.to_string())])
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    parse_item_assets(&body, ids)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,5 +536,23 @@ mod tests {
             "<h2>About</h2><p>Fast &amp; <b>fun</b></p><ul><li>One</li><li>Two</li></ul>",
         );
         assert_eq!(t, "About\nFast & fun\n• One\n• Two");
+    }
+
+    #[test]
+    fn item_assets_use_hashed_file_names() {
+        let body = br#"{"response":{"store_items":[
+            {"appid":3764200,"assets":{"asset_url_format":"steam/apps/3764200/${FILENAME}?t=1",
+             "library_capsule":"ab12/library_capsule.jpg","header":"cd34/header.jpg"}},
+            {"appid":7,"success":15}]}}"#;
+        let map = parse_item_assets(body, &[3764200, 7, 8]).unwrap();
+        assert_eq!(
+            map[&3764200].portrait.as_deref(),
+            Some(
+                "https://shared.steamstatic.com/store_item_assets/steam/apps/3764200/ab12/library_capsule.jpg?t=1"
+            )
+        );
+        assert_eq!(map[&3764200].hero, None);
+        assert_eq!(map[&7], ItemAssets::default());
+        assert_eq!(map[&8], ItemAssets::default());
     }
 }
