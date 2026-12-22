@@ -84,7 +84,8 @@ Every commit to `main` publishes a build on the
 | Platform | File |
 | --- | --- |
 | Windows x64 / ARM64 | `stearmh-<version>-windows-*.zip` |
-| macOS (Apple Silicon + Intel) | `stearmh-<version>-macos-universal.zip` |
+| macOS, Apple Silicon (M1 or newer) | `stearmh-<version>-macos-apple-silicon.zip` |
+| macOS, Intel | `stearmh-<version>-macos-intel.zip` |
 | Linux x64 / ARM64 | `stearmh-<version>-linux-*.tar.gz` |
 
 Each release includes `SHA256SUMS`, and every file carries a GitHub build
@@ -94,7 +95,12 @@ provenance attestation:
 gh attestation verify stearmh-*.zip --repo rmhstudios/steam
 ```
 
-The macOS build is ad-hoc signed, not notarized. After unzipping, run this
+Not sure which Mac you have? Open **Apple menu → About This Mac**: it shows
+either an Apple chip or an Intel processor. The Apple Silicon build does not
+run on Intel Macs, and the Intel build is slower on Apple Silicon because it
+runs through Rosetta.
+
+The macOS builds are ad-hoc signed, not notarized. After unzipping, run this
 once:
 
 ```bash
