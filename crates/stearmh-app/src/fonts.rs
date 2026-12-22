@@ -5,6 +5,7 @@
 //! | Steam | Motiva Sans | Lato |
 //! | RMH Studios | PP Neue Montreal | Inter |
 //! | Frutiger Aero | Segoe UI | Selawik |
+//! | Apple Style | SF Pro | Inter |
 //!
 //! The preferred faces are commercial or system fonts, so they cannot be
 //! redistributed with STEArMh. At start-up the UI uses the bundled font for
@@ -41,16 +42,23 @@ enum Face {
     Motiva,
     NeueMontreal,
     Segoe,
+    SanFrancisco,
 }
 
 impl Face {
-    const ALL: [Face; 3] = [Face::Motiva, Face::NeueMontreal, Face::Segoe];
+    const ALL: [Face; 4] = [
+        Face::Motiva,
+        Face::NeueMontreal,
+        Face::Segoe,
+        Face::SanFrancisco,
+    ];
 
     fn for_skin(skin: Skin) -> Self {
         match skin {
             Skin::Steam => Face::Motiva,
             Skin::Rmh => Face::NeueMontreal,
             Skin::Aero => Face::Segoe,
+            Skin::Apple => Face::SanFrancisco,
         }
     }
 
@@ -59,6 +67,7 @@ impl Face {
             Face::Motiva => "Motiva Sans",
             Face::NeueMontreal => "PP Neue Montreal",
             Face::Segoe => "Segoe UI",
+            Face::SanFrancisco => "SF Pro",
         }
     }
 
@@ -165,7 +174,7 @@ impl FontSet {
             // Lato's x-height is a little smaller than Motiva Sans', so it is
             // nudged up to occupy the same space at the same pixel size.
             Skin::Steam => Self::from_static(LATO_LIGHT, LATO_REGULAR, LATO_BOLD, LATO_BOLD, 1.04),
-            Skin::Rmh => Self::from_static(
+            Skin::Rmh | Skin::Apple => Self::from_static(
                 INTER_REGULAR,
                 INTER_REGULAR,
                 INTER_SEMIBOLD,
@@ -266,6 +275,7 @@ fn search_roots() -> Vec<PathBuf> {
             roots.push(home.join("Library/Fonts"));
             roots.push("/Applications/Steam.app".into());
             roots.push("/Library/Fonts".into());
+            roots.push("/System/Library/Fonts".into());
         } else if cfg!(target_os = "windows") {
             roots.push(base.data_local_dir().join("Microsoft/Windows/Fonts"));
             if let Some(win) = std::env::var_os("WINDIR") {
@@ -302,7 +312,7 @@ const MAX_DEPTH: usize = 7;
 const MAX_ENTRIES: usize = 60_000;
 const MAX_FONT_BYTES: u64 = 16 * 1024 * 1024;
 
-type Found = [[Option<PathBuf>; 4]; 3];
+type Found = [[Option<PathBuf>; 4]; 4];
 
 fn find_local() -> Vec<(Face, FontSet)> {
     let mut found: Found = Default::default();
@@ -317,6 +327,12 @@ fn find_local() -> Vec<(Face, FontSet)> {
         .into_iter()
         .filter_map(|face| {
             let paths = &found[face.index()];
+            // macOS ships San Francisco as one variable font file.
+            if face == Face::SanFrancisco
+                && let Some(set) = variable_set(paths[1].as_deref())
+            {
+                return Some((face, set));
+            }
             let regular = load(&paths[1])?;
             let bold = load(&paths[3]);
             let medium = load(&paths[2]).or_else(|| bold.clone());
@@ -336,6 +352,27 @@ fn find_local() -> Vec<(Face, FontSet)> {
             ))
         })
         .collect()
+}
+
+/// Builds every weight from one variable font, using its `wght` axis.
+fn variable_set(path: Option<&Path>) -> Option<FontSet> {
+    use skrifa::MetadataProvider;
+    let data = load_font(path?)?;
+    skrifa::FontRef::from_index((*data.font).as_ref(), 0)
+        .ok()?
+        .axes()
+        .get_by_tag(skrifa::Tag::new(b"wght"))?;
+    let at = |wght: f32| {
+        let mut tweak = egui::FontTweak::default();
+        tweak.coords.push(b"wght", wght);
+        Arc::new(data.clone().tweak(tweak))
+    };
+    Some(FontSet {
+        light: at(300.0),
+        regular: at(400.0),
+        medium: at(600.0),
+        bold: at(700.0),
+    })
 }
 
 fn walk(dir: &Path, depth: usize, budget: &mut usize, found: &mut Found) {
@@ -396,6 +433,9 @@ fn classify(lower_name: &str) -> Option<(Face, Weight)> {
         ("neuemontreal", Face::NeueMontreal),
         ("segoe ui", Face::Segoe),
         ("segoeui", Face::Segoe),
+        ("sf-pro-text", Face::SanFrancisco),
+        ("sf-pro", Face::SanFrancisco),
+        ("sfns", Face::SanFrancisco),
     ]
     .into_iter()
     .find_map(|(prefix, face)| stem.strip_prefix(prefix).map(|rest| (face, rest)))?;
@@ -451,6 +491,12 @@ mod tests {
             classify("ppneuemontreal-medium.otf"),
             Some((Face::NeueMontreal, Weight::Medium))
         );
+        let sf = |w| Some((Face::SanFrancisco, w));
+        assert_eq!(classify("sfns.ttf"), sf(Weight::Regular));
+        assert_eq!(classify("sf-pro.ttf"), sf(Weight::Regular));
+        assert_eq!(classify("sf-pro-text-semibold.otf"), sf(Weight::Medium));
+        assert_eq!(classify("sfnsmono.ttf"), None);
+        assert_eq!(classify("sfnsitalic.ttf"), None);
     }
 
     #[test]

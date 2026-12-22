@@ -5,9 +5,10 @@ use std::time::Instant;
 use eframe::egui::{self, Align, Color32, Layout, RichText, ScrollArea, Sense, Vec2};
 use stearmh_steam::{EFriendRelationship, EPersonaState, Persona, SteamId};
 
-use crate::app::StearmhApp;
+use crate::app::{ProfileSection, StearmhApp};
 use crate::backend::Command;
-use crate::fonts::RichWeight;
+use crate::fonts::{RichWeight, Weight, font};
+use crate::icons::{self, Icon};
 use crate::theme;
 
 fn status_color(p: Option<&Persona>) -> Color32 {
@@ -49,12 +50,12 @@ pub fn panel(app: &mut StearmhApp, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("FRIENDS")
+                    RichText::new(theme::caps("FRIENDS"))
                         .bold()
                         .color(theme::p().text_bright),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.small_button("x").clicked() {
+                    if icons::button(ui, Icon::Close, 22.0, "Close").clicked() {
                         app.friends.open = false;
                     }
                 });
@@ -125,73 +126,74 @@ pub fn panel(app: &mut StearmhApp, ui: &mut egui::Ui) {
                         continue;
                     }
                     ui.label(
-                        RichText::new(format!("{title} ({})", members.len()))
+                        RichText::new(format!("{} ({})", theme::caps(title), members.len()))
                             .size(11.0)
                             .color(theme::p().text_dim),
                     );
                     for (id, _, name) in members {
                         let p = app.friends.personas.get(id);
                         let (rect, resp) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), 40.0),
+                            Vec2::new(ui.available_width(), 42.0),
                             Sense::click(),
                         );
-                        if resp.hovered() {
-                            ui.painter().rect_filled(rect, 2, theme::p().sidebar_hover);
-                        }
-                        let avatar_rect = egui::Rect::from_min_size(
-                            rect.min + Vec2::new(2.0, 4.0),
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, name)
+                        });
+                        let lit = resp.hovered() || resp.context_menu_opened();
+                        let t = theme::hover_amount(ui, resp.id, lit);
+                        ui.painter().rect_filled(
+                            rect,
+                            theme::p().widget_radius.min(8),
+                            theme::p().sidebar_hover.gamma_multiply(t),
+                        );
+                        let avatar = egui::Rect::from_min_size(
+                            rect.min + Vec2::new(4.0, 5.0),
                             Vec2::splat(32.0),
                         );
                         let url = p
                             .map(Persona::avatar_url)
                             .unwrap_or_else(|| stearmh_steam::client::avatar_url(None));
-                        egui::Image::new(url).paint_at(ui, avatar_rect);
-                        ui.painter().rect_stroke(
-                            avatar_rect,
+                        super::library::paint_art(
+                            ui,
+                            &[url],
+                            avatar,
+                            2,
+                            super::library::Fit::Cover,
+                        );
+                        // Steam marks status with a strip beside the avatar.
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_size(
+                                avatar.right_top() + Vec2::new(1.0, 0.0),
+                                Vec2::new(2.0, 32.0),
+                            ),
                             0,
-                            egui::Stroke::new(1.5, status_color(p)),
-                            egui::StrokeKind::Outside,
+                            status_color(p),
                         );
                         let unread = app.friends.chats.get(id).map(|c| c.unread).unwrap_or(0);
-                        let mut label = name.clone();
-                        if unread > 0 {
-                            label = format!("{label}  ({unread})");
-                        }
+                        let label = if unread > 0 {
+                            format!("{name}  ({unread})")
+                        } else {
+                            name.clone()
+                        };
                         let painter = ui.painter().with_clip_rect(rect);
                         painter.text(
-                            rect.min + Vec2::new(42.0, 6.0),
-                            egui::Align2::LEFT_TOP,
+                            rect.min + Vec2::new(46.0, 13.0),
+                            egui::Align2::LEFT_CENTER,
                             label,
-                            egui::FontId::proportional(13.0),
+                            font(13.5, Weight::Medium),
                             status_color(p),
                         );
                         painter.text(
-                            rect.min + Vec2::new(42.0, 23.0),
-                            egui::Align2::LEFT_TOP,
+                            rect.min + Vec2::new(46.0, 30.0),
+                            egui::Align2::LEFT_CENTER,
                             status_text(p, app).replace('\n', " · "),
-                            egui::FontId::proportional(10.5),
+                            font(11.5, Weight::Regular),
                             theme::p().text_dim,
                         );
-                        if resp.double_clicked() || resp.clicked() {
+                        if resp.clicked() {
                             open_chat = Some(*id);
                         }
-                        resp.context_menu(|ui| {
-                            if ui.button("Send Message").clicked() {
-                                open_chat = Some(*id);
-                                ui.close();
-                            }
-                            if ui.button("View Profile").clicked() {
-                                ui.ctx().open_url(egui::OpenUrl::new_tab(id.profile_url()));
-                                ui.close();
-                            }
-                            if ui
-                                .button(RichText::new("Remove Friend").color(theme::p().error))
-                                .clicked()
-                            {
-                                app.backend.send(Command::RemoveFriend(*id));
-                                ui.close();
-                            }
-                        });
+                        theme::context_menu(&resp, |ui| person_menu(app, ui, *id));
                     }
                     ui.add_space(6.0);
                 }
@@ -200,7 +202,7 @@ pub fn panel(app: &mut StearmhApp, ui: &mut egui::Ui) {
                 }
                 ui.separator();
                 ui.label(
-                    RichText::new("ADD A FRIEND (SteamID64)")
+                    RichText::new(theme::caps("ADD A FRIEND (SteamID64)"))
                         .size(11.0)
                         .color(theme::p().text_dim),
                 );
@@ -220,6 +222,54 @@ pub fn panel(app: &mut StearmhApp, ui: &mut egui::Ui) {
                 });
             });
         });
+}
+
+/// The right-click menu of a person.
+pub fn person_menu(app: &mut StearmhApp, ui: &mut egui::Ui, id: SteamId) {
+    let friend = matches!(
+        app.friends.relationships.get(&id),
+        Some(EFriendRelationship::Friend)
+    );
+    let profile = |section| (Some(format!("profiles/{}", id.0)), section);
+    if friend && ui.button("Send Message").clicked() {
+        app.open_chat(id);
+    }
+    if ui.button("View Profile").clicked() {
+        let (user, section) = profile(ProfileSection::Main);
+        app.open_profile(user, section);
+    }
+    ui.menu_button("View", |ui| {
+        for (label, section) in [
+            ("Games", ProfileSection::Games),
+            ("Badges", ProfileSection::Badges),
+            ("Inventory", ProfileSection::Inventory),
+            ("Friends", ProfileSection::Friends),
+        ] {
+            if ui.button(label).clicked() {
+                let (user, section) = profile(section);
+                app.open_profile(user, section);
+            }
+        }
+    });
+    let game = app.friends.personas.get(&id).and_then(|p| p.game_app_id);
+    if let Some(game) = game.filter(|&g| g != 0)
+        && ui.button("View Game").clicked()
+    {
+        app.open_store_app(game);
+    }
+    ui.separator();
+    if ui.button("Copy Steam ID").clicked() {
+        ui.ctx().copy_text(id.0.to_string());
+    }
+    if friend {
+        ui.separator();
+        if ui
+            .button(RichText::new("Remove Friend").color(theme::p().error))
+            .clicked()
+        {
+            app.send(Command::RemoveFriend(id));
+        }
+    }
 }
 
 pub fn chat_windows(app: &mut StearmhApp, ctx: &egui::Context) {
