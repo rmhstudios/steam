@@ -39,6 +39,7 @@ url = "2.5.9"
 stearmh-proto = { version = "0.1.0", path = "../stearmh-proto" }
 stearmh-vdf = { version = "0.1.0", path = "../stearmh-vdf" }
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+scraper = { version = "0.29.0", default-features = false }
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
