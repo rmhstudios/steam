@@ -38,10 +38,13 @@ jobs:
           - name: windows-aarch64
             os: windows-11-arm
             target: aarch64-pc-windows-msvc
-          - name: macos-universal
+          - name: macos-apple-silicon
             os: macos-latest
             target: aarch64-apple-darwin
-            extra_target: x86_64-apple-darwin
+          # Cross-compiled on the Apple Silicon runner.
+          - name: macos-intel
+            os: macos-latest
+            target: x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -67,21 +70,15 @@ jobs:
           sudo apt-get install -y -q --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}${{ matrix.extra_target && format(',{0}', matrix.extra_target) || '' }}
+          targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
           cache-on-failure: true
 
-      # One invocation for both macOS targets lets Cargo build them in
-      # parallel instead of one after the other.
       - name: Build
-        shell: bash
-        run: |
-          cargo build --release --locked -p stearmh-app \
-            --target ${{ matrix.target }} \
-            ${{ matrix.extra_target && format('--target {0}', matrix.extra_target) || '' }}
+        run: cargo build --release --locked -p stearmh-app --target ${{ matrix.target }}
 
       - name: Package
         id: package
@@ -100,16 +97,16 @@ jobs:
             macos-*)
               APP="$NAME/STEArMh.app"
               mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-              lipo -create -output "$APP/Contents/MacOS/stearmh" \
-                "target/${{ matrix.target }}/release/stearmh" \
-                "target/${{ matrix.extra_target }}/release/stearmh"
+              cp "target/${{ matrix.target }}/release/stearmh" "$APP/Contents/MacOS/"
               sed "s/@VERSION@/${VERSION}/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
+              cp packaging/macos/STEArMh.icns "$APP/Contents/Resources/"
               codesign --force --deep --sign - "$APP"
               ditto -c -k --keepParent "$NAME" "dist/${NAME}.zip"
               ;;
             linux-*)
               cp "target/${{ matrix.target }}/release/stearmh" "$NAME/"
               cp packaging/linux/io.github.rmhstudios.stearmh.desktop "$NAME/"
+              cp packaging/icon/stearmh.svg "$NAME/io.github.rmhstudios.stearmh.svg"
               tar -czf "dist/${NAME}.tar.gz" "$NAME"
               ;;
           esac

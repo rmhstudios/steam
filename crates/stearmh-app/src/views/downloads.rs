@@ -1,11 +1,11 @@
 //! The Downloads page.
 
-use eframe::egui::{self, Margin, RichText, ScrollArea, Vec2};
-use stearmh_steam::apps::art;
-use stearmh_steam::content::Phase;
+use eframe::egui::{self, Margin, RichText, ScrollArea, Sense, Vec2};
 
-use crate::app::{StearmhApp, fraction};
+use super::library::{self, Fit, paint_art};
+use crate::app::StearmhApp;
 use crate::backend::Command;
+use crate::fonts::RichWeight;
 use crate::theme;
 
 pub fn show(app: &mut StearmhApp, ui: &mut egui::Ui) {
@@ -19,6 +19,7 @@ pub fn show(app: &mut StearmhApp, ui: &mut egui::Ui) {
             ui.label(
                 RichText::new("Downloads")
                     .size(24.0)
+                    .medium()
                     .color(theme::p().text_bright),
             );
             ui.add_space(10.0);
@@ -26,82 +27,113 @@ pub fn show(app: &mut StearmhApp, ui: &mut egui::Ui) {
                 ui.label("There are no downloads in the queue.");
                 return;
             }
-            let mut cancel = None;
-            let mut resume = None;
-            let mut clear = Vec::new();
+            // Running downloads first.
+            let mut ids: Vec<(bool, u32)> = app
+                .downloads
+                .iter()
+                .map(|(id, d)| (d.finished, *id))
+                .collect();
+            ids.sort_unstable();
             ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                for (&app_id, d) in &app.downloads {
-                    theme::card_frame(theme::p().panel).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::Image::new(art::capsule_small(app_id))
-                                    .fit_to_exact_size(Vec2::new(184.0, 69.0)),
-                            );
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(&d.name)
-                                        .size(16.0)
-                                        .color(theme::p().text_bright),
-                                );
-                                let status = match (&d.error, d.finished, d.progress.phase) {
-                                    (Some(e), _, _) => e.clone(),
-                                    (None, true, _) => "Completed".into(),
-                                    (None, false, Phase::Preparing) => "Preparing…".into(),
-                                    (None, false, Phase::Verifying) => {
-                                        "Verifying existing files…".into()
-                                    }
-                                    (None, false, _) => format!(
-                                        "{} of {}  •  {}/s  •  {} of {} files",
-                                        theme::bytes(d.progress.done_bytes),
-                                        theme::bytes(d.progress.total_bytes),
-                                        theme::bytes(d.rate as u64),
-                                        d.progress.done_files,
-                                        d.progress.total_files
-                                    ),
-                                };
-                                ui.label(RichText::new(status).color(if d.error.is_some() {
-                                    theme::p().error
-                                } else {
-                                    theme::p().text
-                                }));
-                                ui.add(
-                                    egui::ProgressBar::new(fraction(&d.progress))
-                                        .desired_width(ui.available_width().min(500.0)),
-                                );
-                            });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if d.finished {
-                                        if ui.button("x").on_hover_text("Clear").clicked() {
-                                            clear.push(app_id);
-                                        }
-                                        if d.error.is_some() && ui.button("Resume").clicked() {
-                                            resume = Some(app_id);
-                                        }
-                                    } else if ui.button("Pause").clicked() {
-                                        cancel = Some(app_id);
-                                    }
-                                },
-                            );
-                        });
-                    });
+                for (_, app_id) in ids {
+                    item(app, ui, app_id);
                     ui.add_space(8.0);
                 }
             });
-            if let Some(id) = cancel {
-                app.send(Command::CancelDownload(id));
+        });
+}
+
+fn item(app: &mut StearmhApp, ui: &mut egui::Ui, app_id: u32) {
+    let pal = theme::p();
+    let Some(d) = app.downloads.get(&app_id) else {
+        return;
+    };
+    let (name, progress, rate) = (d.name.clone(), d.progress.clone(), d.rate);
+    let (error, finished) = (d.error.clone(), d.finished);
+    let card = theme::card_frame(pal.panel).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            let (art, resp) = ui.allocate_exact_size(Vec2::new(184.0, 86.0), Sense::click());
+            ui.painter()
+                .rect_filled(art, pal.card_radius.min(8), pal.placeholder.1);
+            paint_art(
+                ui,
+                &library::header_urls(app, app_id),
+                art,
+                pal.card_radius.min(8),
+                Fit::Cover,
+            );
+            if resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                app.open_library_game(app_id);
             }
-            if let Some(id) = resume {
-                app.downloads.remove(&id);
-                app.send(Command::Install {
-                    app_id: id,
-                    library: None,
-                });
+            ui.add_space(8.0);
+            let button_w = 110.0;
+            let width = (ui.available_width() - button_w).max(180.0);
+            ui.vertical(|ui| {
+                ui.set_width(width);
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(&name)
+                        .size(16.0)
+                        .medium()
+                        .color(pal.text_bright),
+                );
+                match (&error, finished) {
+                    (Some(e), _) => {
+                        let paused = e == crate::backend::PAUSED;
+                        ui.label(RichText::new(e).color(if paused {
+                            pal.text_dim
+                        } else {
+                            pal.error
+                        }));
+                    }
+                    (None, true) => {
+                        ui.label(RichText::new("Completed").color(pal.text_dim));
+                    }
+                    (None, false) => {
+                        super::game::download_status(ui, &progress, rate, width.min(560.0));
+                        if progress.total_files > 0 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} of {} files",
+                                    progress.done_files, progress.total_files
+                                ))
+                                .size(12.0)
+                                .color(pal.text_dim),
+                            );
+                        }
+                    }
+                }
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !finished {
+                    if ui.button("Pause").clicked() {
+                        app.send(Command::CancelDownload(app_id));
+                    }
+                } else {
+                    if ui.button("Clear").clicked() {
+                        app.downloads.remove(&app_id);
+                    }
+                    if error.is_some() && ui.button("Resume").clicked() {
+                        app.send(Command::Install {
+                            app_id,
+                            library: None,
+                        });
+                    }
+                }
+            });
+        });
+    });
+    // Anywhere on the card opens its menu, over the buttons too.
+    egui::Popup::context_menu(&card.response)
+        .style(theme::menu_style as fn(&mut egui::Style))
+        .show(|ui| {
+            if finished && ui.button("Clear from list").clicked() {
+                app.downloads.remove(&app_id);
             }
-            for id in clear {
-                app.downloads.remove(&id);
-            }
+            library::game_menu(app, ui, app_id);
         });
 }

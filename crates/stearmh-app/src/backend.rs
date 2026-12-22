@@ -11,7 +11,12 @@ use eframe::egui;
 use stearmh_library::{Dirs, InstalledApp, LibraryFolder, Settings};
 use stearmh_steam::apps::OwnedGame;
 use stearmh_steam::auth::{AuthSession, Confirmation, Tokens};
+use stearmh_steam::community::{Community, Feed, Found, Hub, Section};
 use stearmh_steam::content::{self, CancelToken, Progress, TargetOs};
+use stearmh_steam::game::{self, Achievement, Branding, FriendsWhoPlay, NewsItem};
+use stearmh_steam::profile::{
+    self, BadgesPage, Comments, Files, GroupCard, InventoryApp, Items, Person, Profile, Review,
+};
 use stearmh_steam::store::{self, AppDetails, SearchItem, StoreFront, StoreLocale};
 use stearmh_steam::{
     EChatEntryType, EFriendRelationship, EPersonaState, EResult, Error as SteamError, Event,
@@ -22,6 +27,9 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use crate::credentials;
+
+/// The message of a download that stopped because the user paused it.
+pub const PAUSED: &str = "Paused";
 
 /// Requests from the UI.
 #[derive(Debug)]
@@ -65,6 +73,21 @@ pub enum Command {
     AddFriend(SteamId),
     RemoveFriend(SteamId),
     SaveSettings(Box<Settings>),
+    /// Look up artwork file names for these apps.
+    LoadAssets(Vec<u32>),
+    /// Load or change part of a profile: whose (`profiles/<id>` or
+    /// `id/<name>`), their SteamID once known, and what.
+    Profile(String, SteamId, ProfileRequest),
+    LoadFeed {
+        section: Section,
+        recent: bool,
+        page: u32,
+    },
+    LoadHubs,
+    SearchHubs(String),
+    SearchPeople(String),
+    /// Load what a library game page shows: news, achievements, friends.
+    LoadGame(u32),
 }
 
 /// What the login screen should show.
@@ -106,6 +129,25 @@ pub enum Update {
         steam_id: SteamId,
         access_token: String,
     },
+    /// The sign-in choices the backend stored in the settings file.
+    RememberedAccount {
+        remember: bool,
+        account: Option<String>,
+    },
+    /// Artwork file names for apps, from the store.
+    Assets(HashMap<u32, store::ItemAssets>),
+    Profile(String, ProfileRequest, Result<ProfileReply, String>),
+    Feed {
+        section: Section,
+        recent: bool,
+        page: u32,
+        result: Result<Feed, String>,
+    },
+    Hubs(Vec<Hub>),
+    HubResults(String, Result<Vec<Hub>, String>),
+    PeopleResults(String, Result<Vec<Found>, String>),
+    /// Part of a library game page.
+    Game(u32, GamePart),
     /// Session ended. `reconnecting` means STEArMh is trying to restore it.
     Disconnected {
         reason: String,
@@ -152,6 +194,64 @@ pub enum Update {
     },
 }
 
+/// Something a profile page needs.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ProfileRequest {
+    Main,
+    Games,
+    Friends,
+    Groups,
+    Badges(u32),
+    Files(FileKind, u32),
+    Reviews(u32),
+    Inventory,
+    Items {
+        app_id: u32,
+        context: String,
+        from: Option<String>,
+    },
+    Comments {
+        start: u64,
+        count: u32,
+    },
+    Aliases,
+    PostComment(String),
+    DeleteComment(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FileKind {
+    Screenshots,
+    Artwork,
+    Videos,
+    Workshop,
+    Guides,
+}
+
+#[derive(Debug)]
+pub enum ProfileReply {
+    Main(Box<Profile>),
+    Games(Vec<OwnedGame>),
+    Friends(Vec<Person>),
+    Groups(Vec<GroupCard>),
+    Badges(BadgesPage),
+    Files(Files),
+    Reviews(Vec<Review>, u32),
+    Inventory(Vec<InventoryApp>),
+    Items(Items),
+    Comments(Comments),
+    Aliases(Vec<(String, String)>),
+}
+
+/// The parts of a library game page, which arrive separately.
+#[derive(Debug)]
+pub enum GamePart {
+    Branding(Box<Branding>, Vec<u32>),
+    News(Result<Vec<NewsItem>, String>),
+    Friends(FriendsWhoPlay),
+    Achievements(Vec<Achievement>),
+}
+
 /// UI-side handle for sending commands.
 #[derive(Clone)]
 pub struct BackendHandle {
@@ -178,6 +278,8 @@ struct Shared {
     user_logged_out: std::sync::atomic::AtomicBool,
     downloads: Mutex<HashMap<u32, CancelToken>>,
     appinfo: Mutex<HashMap<u32, KeyValues>>,
+    /// The signed-in community site, once there is a web token.
+    community: Mutex<Option<Community>>,
     friends: Mutex<HashSet<SteamId>>,
 }
 
@@ -241,6 +343,7 @@ pub fn spawn(
         auth: tokio::sync::Mutex::new(None),
         login_task: Mutex::new(None),
         session_tokens: Mutex::new(None),
+        community: Mutex::new(None),
         user_logged_out: std::sync::atomic::AtomicBool::new(false),
         downloads: Mutex::new(HashMap::new()),
         appinfo: Mutex::new(HashMap::new()),
@@ -317,6 +420,7 @@ async fn handle(s: S, cmd: Command) {
             {
                 credentials::delete_refresh_token(&account);
             }
+            *s.community.lock().expect("community lock") = None;
             s.emit(Update::LoggedOut);
         }
         Command::WebSession => {
@@ -324,10 +428,16 @@ async fn handle(s: S, cmd: Command) {
             if let (Ok(client), Some((_, refresh))) = (s.logged_in_client(), tokens) {
                 let steam_id = client.steam_id();
                 match stearmh_steam::auth::web_access_token(&client, &refresh, steam_id).await {
-                    Ok(access_token) => s.emit(Update::WebSession {
-                        steam_id,
-                        access_token,
-                    }),
+                    Ok(access_token) => {
+                        match Community::new(Some((steam_id, access_token.clone()))) {
+                            Ok(c) => *s.community.lock().expect("community lock") = Some(c),
+                            Err(e) => tracing::warn!("community sign-in failed: {e}"),
+                        }
+                        s.emit(Update::WebSession {
+                            steam_id,
+                            access_token,
+                        });
+                    }
                     Err(e) => tracing::warn!("web sign-in failed: {e}"),
                 }
             }
@@ -422,12 +532,62 @@ async fn handle(s: S, cmd: Command) {
                 let _ = c.remove_friend(id);
             }
         }
+        Command::LoadAssets(ids) => load_assets(&s, ids).await,
+        Command::LoadGame(app_id) => load_game(&s, app_id).await,
+        Command::Profile(user, id, req) => {
+            let r = load_profile(&s, &user, id, req.clone())
+                .await
+                .map_err(|e| friendly(&e));
+            s.emit(Update::Profile(user, req, r));
+        }
+        Command::LoadFeed {
+            section,
+            recent,
+            page,
+        } => {
+            let result = match community(&s) {
+                Ok(c) => c.feed(section, recent, page).await,
+                Err(e) => Err(e),
+            };
+            s.emit(Update::Feed {
+                section,
+                recent,
+                page,
+                result: result.map_err(|e| friendly(&e)),
+            });
+        }
+        Command::LoadHubs => {
+            // The page is fine without this list.
+            if let Ok(c) = community(&s)
+                && let Ok(hubs) = c.popular_hubs().await
+            {
+                s.emit(Update::Hubs(hubs));
+            }
+        }
+        Command::SearchHubs(term) => {
+            let r = match community(&s) {
+                Ok(c) => c.search_hubs(&term).await,
+                Err(e) => Err(e),
+            };
+            s.emit(Update::HubResults(term, r.map_err(|e| friendly(&e))));
+        }
+        Command::SearchPeople(term) => {
+            let r = match community(&s) {
+                Ok(c) => c.search_people(&term).await,
+                Err(e) => Err(e),
+            };
+            s.emit(Update::PeopleResults(term, r.map_err(|e| friendly(&e))));
+        }
         Command::SaveSettings(settings) => {
             if let Err(e) = settings.save(&s.dirs) {
                 s.emit(Update::Error(format!("Could not save settings: {e}")));
             }
-            *s.settings.lock().expect("settings lock") = *settings;
-            refresh_installed(&s).await;
+            let old = std::mem::replace(&mut *s.settings.lock().expect("settings lock"), *settings);
+            let folders_changed =
+                old.extra_libraries != s.settings.lock().expect("settings lock").extra_libraries;
+            if folders_changed {
+                refresh_installed(&s).await;
+            }
         }
     }
 }
@@ -581,6 +741,10 @@ async fn finish_login(s: &S, tokens: Tokens, remember: bool) -> Result<(), Steam
         settings.remember_account = remember;
         settings.last_account = remember.then(|| account.clone());
         let _ = settings.save(&s.dirs);
+        s.emit(Update::RememberedAccount {
+            remember,
+            account: settings.last_account.clone(),
+        });
     }
     if remember && !credentials::save_refresh_token(&account, &tokens.refresh_token) {
         s.emit(Update::Toast(
@@ -793,6 +957,178 @@ async fn load_owned_games(s: &S) {
     }
 }
 
+/// Resolves artwork file names, answering from the disk cache first so the
+/// library paints at once.
+async fn load_assets(s: &S, ids: Vec<u32>) {
+    const MAX_AGE: Duration = Duration::from_secs(7 * 86_400);
+    let path = s.dirs.cache.join("assets.json");
+    let mut cached: HashMap<u32, store::ItemAssets> = tokio::fs::read(&path)
+        .await
+        .ok()
+        .and_then(|b| store::ItemAssets::map_from_json(&b))
+        .unwrap_or_default();
+    let fresh = tokio::fs::metadata(&path)
+        .await
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < MAX_AGE);
+    let known: HashMap<_, _> = ids
+        .iter()
+        .filter_map(|id| Some((*id, cached.get(id)?.clone())))
+        .collect();
+    if !known.is_empty() {
+        s.emit(Update::Assets(known));
+    }
+    let wanted: Vec<u32> = ids
+        .into_iter()
+        .filter(|id| !fresh || !cached.contains_key(id))
+        .collect();
+    let mut changed = false;
+    for chunk in wanted.chunks(store::ASSET_BATCH) {
+        match store::item_assets(chunk, &s.locale()).await {
+            Ok(found) => {
+                cached.extend(found.clone());
+                changed = true;
+                s.emit(Update::Assets(found));
+            }
+            Err(e) => {
+                warn!(error = %e, "artwork lookup failed");
+                break;
+            }
+        }
+    }
+    if changed && let Some(json) = store::ItemAssets::map_to_json(&cached) {
+        let _ = tokio::fs::create_dir_all(&s.dirs.cache).await;
+        let _ = tokio::fs::write(&path, json).await;
+    }
+}
+
+/// The community site, signed in when possible.
+fn community(s: &S) -> Result<Community, SteamError> {
+    match s.community.lock().expect("community lock").clone() {
+        Some(c) => Ok(c),
+        None => Community::new(None),
+    }
+}
+
+async fn load_profile(
+    s: &S,
+    user: &str,
+    id: SteamId,
+    req: ProfileRequest,
+) -> Result<ProfileReply, SteamError> {
+    let c = community(s)?;
+    let paged = |n: u32| n.to_string();
+    Ok(match req {
+        ProfileRequest::Main => {
+            let html = c.profile_page(user, "", &[]).await?;
+            ProfileReply::Main(Box::new(profile::parse(&html)?))
+        }
+        ProfileRequest::Games => {
+            let client = s.logged_in_client().map_err(SteamError::Community)?;
+            ProfileReply::Games(client.owned_games(id).await?)
+        }
+        ProfileRequest::Friends => {
+            let html = c.profile_page(user, "friends/", &[]).await?;
+            ProfileReply::Friends(profile::parse_friends(&html)?)
+        }
+        ProfileRequest::Groups => {
+            let html = c.profile_page(user, "groups/", &[]).await?;
+            ProfileReply::Groups(profile::parse_groups(&html)?)
+        }
+        ProfileRequest::Badges(page) => {
+            let html = c
+                .profile_page(user, "badges/", &[("p", &paged(page))])
+                .await?;
+            ProfileReply::Badges(profile::parse_badges(&html)?)
+        }
+        ProfileRequest::Files(kind, page) => {
+            let page = paged(page);
+            let mut query = vec![("p", page.as_str())];
+            let section = match kind {
+                FileKind::Screenshots => "screenshots/",
+                FileKind::Artwork => "images/",
+                FileKind::Videos => "videos/",
+                FileKind::Workshop => "myworkshopfiles/",
+                FileKind::Guides => {
+                    query.push(("section", "guides"));
+                    "myworkshopfiles/"
+                }
+            };
+            match kind {
+                FileKind::Screenshots | FileKind::Artwork => {
+                    query.extend([("sort", "newestfirst"), ("view", "imagewall")]);
+                }
+                FileKind::Workshop => query.push(("numperpage", "30")),
+                _ => {}
+            }
+            let html = c.profile_page(user, section, &query).await?;
+            ProfileReply::Files(profile::parse_files(&html)?)
+        }
+        ProfileRequest::Reviews(page) => {
+            let html = c
+                .profile_page(user, "recommended/", &[("p", &paged(page))])
+                .await?;
+            let (list, pages) = profile::parse_reviews(&html)?;
+            ProfileReply::Reviews(list, pages)
+        }
+        ProfileRequest::Inventory => {
+            let html = c.profile_page(user, "inventory/", &[]).await?;
+            ProfileReply::Inventory(profile::parse_inventory_apps(&html)?)
+        }
+        ProfileRequest::Items {
+            app_id,
+            context,
+            from,
+        } => ProfileReply::Items(c.items(id, app_id, &context, from.as_deref()).await?),
+        ProfileRequest::Comments { start, count } => {
+            ProfileReply::Comments(c.comments(id, start, count).await?)
+        }
+        ProfileRequest::Aliases => ProfileReply::Aliases(c.aliases(user).await?),
+        ProfileRequest::PostComment(text) => {
+            ProfileReply::Comments(c.post_comment(id, &text).await?)
+        }
+        ProfileRequest::DeleteComment(gid) => {
+            ProfileReply::Comments(c.delete_comment(id, &gid).await?)
+        }
+    })
+}
+
+/// Loads the parts of a game page side by side, each shown as it arrives.
+async fn load_game(s: &S, app_id: u32) {
+    let part = |p| s.emit(Update::Game(app_id, p));
+    let branding = async {
+        if let Some(app) = app_info(s, &[app_id]).await.remove(&app_id) {
+            part(GamePart::Branding(
+                Box::new(Branding::from_appinfo(app_id, &app)),
+                game::dlc_ids(&app),
+            ));
+        }
+    };
+    let news = async {
+        let locale = s.locale();
+        let r = game::news(app_id, 12, &locale).await;
+        part(GamePart::News(r.map_err(|e| friendly(&e))));
+    };
+    let client = s.logged_in_client().ok();
+    let friends = async {
+        if let Some(c) = &client
+            && let Ok(f) = c.friends_who_play(app_id).await
+        {
+            part(GamePart::Friends(f));
+        }
+    };
+    let achievements = async {
+        if let Some(c) = &client
+            && let Ok(a) = c.achievements(app_id).await
+        {
+            part(GamePart::Achievements(a));
+        }
+    };
+    tokio::join!(branding, news, friends, achievements);
+}
+
 async fn refresh_installed(s: &S) {
     let s2 = s.clone();
     let result = tokio::task::spawn_blocking(move || {
@@ -925,8 +1261,12 @@ async fn install(s: &S, app_id: u32, library: Option<PathBuf>) {
             last_updated: 0,
             installed_depots: BTreeMap::new(),
         });
-        record.state_flags =
-            stearmh_library::state::UPDATE_REQUIRED | stearmh_library::state::UPDATE_RUNNING;
+        // Like Steam, a game stays "fully installed" while it is updated, so
+        // it keeps its place in the library.
+        let installed_flag = record.state_flags & stearmh_library::state::FULLY_INSTALLED;
+        record.state_flags = installed_flag
+            | stearmh_library::state::UPDATE_REQUIRED
+            | stearmh_library::state::UPDATE_RUNNING;
         stearmh_library::write_manifest(&record).map_err(|e| e.to_string())?;
         refresh_installed(s).await;
 
@@ -945,11 +1285,12 @@ async fn install(s: &S, app_id: u32, library: Option<PathBuf>) {
         let manifests = match manifests {
             Ok(m) => m,
             Err(e) => {
-                record.state_flags =
-                    stearmh_library::state::UPDATE_REQUIRED | stearmh_library::state::UPDATE_PAUSED;
+                record.state_flags = installed_flag
+                    | stearmh_library::state::UPDATE_REQUIRED
+                    | stearmh_library::state::UPDATE_PAUSED;
                 let _ = stearmh_library::write_manifest(&record);
                 return Err(if token.is_cancelled() {
-                    "Download paused.".to_owned()
+                    PAUSED.to_owned()
                 } else {
                     e.to_string()
                 });

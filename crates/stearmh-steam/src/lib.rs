@@ -13,12 +13,16 @@
 pub mod apps;
 pub mod auth;
 pub mod client;
+pub mod community;
 pub mod content;
 pub mod directory;
 pub mod enums;
 pub mod friends;
+pub mod game;
+pub mod html;
 pub mod net;
 pub mod packet;
+pub mod profile;
 pub mod steamid;
 pub mod store;
 mod transport;
@@ -58,6 +62,9 @@ pub enum Error {
     Logon(EResult),
     #[error("{0}")]
     Auth(String),
+    /// A message from a Steam Community page.
+    #[error("{0}")]
+    Community(String),
     #[error("content error: {0}")]
     Content(String),
 }

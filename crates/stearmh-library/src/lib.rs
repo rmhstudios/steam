@@ -4,7 +4,7 @@
 //! (`steamapps/common/<installdir>` plus `steamapps/appmanifest_<appid>.acf`),
 //! so libraries can be shared with an existing Steam installation in both directions.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
@@ -149,9 +149,33 @@ impl Dirs {
         })
     }
 
-    /// The default library STEArMh installs into.
-    pub fn default_library(&self) -> LibraryFolder {
+    /// The library early versions of STEArMh installed into. Still scanned
+    /// when it exists, so games installed there keep working.
+    pub fn legacy_library(&self) -> LibraryFolder {
         LibraryFolder::new(self.data.join("library"))
+    }
+
+    /// Where new games are installed unless the user picks another folder:
+    /// the official client's own library, so both clients share one set of
+    /// games.
+    pub fn default_library(&self) -> LibraryFolder {
+        self.pick_default(&steam_install_candidates())
+    }
+
+    fn pick_default(&self, candidates: &[PathBuf]) -> LibraryFolder {
+        // An existing Steam install wins, wherever it is. Otherwise use the
+        // place Steam would install to, if we may write there (a standard
+        // Windows user cannot create folders under Program Files).
+        candidates
+            .iter()
+            .find(|c| c.join("steamapps").is_dir())
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .find(|c| std::fs::create_dir_all(c.join("steamapps")).is_ok())
+            })
+            .map(LibraryFolder::new)
+            .unwrap_or_else(|| self.legacy_library())
     }
 }
 
@@ -160,6 +184,7 @@ pub fn steam_install_candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
     let home = directories::BaseDirs::new().map(|b| b.home_dir().to_owned());
     if cfg!(target_os = "windows") {
+        out.extend(registry_steam_path());
         for var in ["ProgramFiles(x86)", "ProgramFiles"] {
             if let Ok(pf) = std::env::var(var) {
                 out.push(PathBuf::from(pf).join("Steam"));
@@ -176,6 +201,27 @@ pub fn steam_install_candidates() -> Vec<PathBuf> {
         out.push(h.join("snap/steam/common/.local/share/Steam"));
     }
     out
+}
+
+/// The install path the Windows Steam client records in the registry, which
+/// covers installs outside Program Files.
+#[cfg(target_os = "windows")]
+fn registry_steam_path() -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = Command::new("reg")
+        .args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let path = text.split_once("REG_SZ")?.1.lines().next()?.trim();
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn registry_steam_path() -> Option<PathBuf> {
+    None
 }
 
 /// Reads `steamapps/libraryfolders.vdf` from a Steam install.
@@ -210,7 +256,12 @@ pub fn read_library_folders(steam_root: &Path) -> Result<Vec<LibraryFolder>, Err
 
 /// Every library folder STEArMh should look at: its own plus any Steam libraries found.
 pub fn discover_libraries(dirs: &Dirs, extra: &[PathBuf]) -> Vec<LibraryFolder> {
+    // The default comes first: it is where new games go.
     let mut libs = vec![dirs.default_library()];
+    let legacy = dirs.legacy_library();
+    if legacy.steamapps().is_dir() {
+        libs.push(legacy);
+    }
     libs.extend(extra.iter().cloned().map(LibraryFolder::new));
     for root in steam_install_candidates() {
         if root.join("steamapps").is_dir() {
@@ -447,11 +498,29 @@ pub struct Settings {
     pub last_account: Option<String>,
     pub start_minimized: bool,
     pub ui_scale: f32,
-    /// The interface skin: "steam", "rmh" or "aero".
+    /// The interface skin: "steam", "rmh", "aero" or "apple".
     pub skin: String,
+    /// Short transitions for menus and page changes.
+    pub animations: bool,
     pub show_offline_friends: bool,
     pub download_parallelism: usize,
     pub launch_options: BTreeMap<u32, String>,
+    /// Games pinned to the Favorites group.
+    pub favorites: BTreeSet<u32>,
+    /// Games hidden from the library.
+    pub hidden: BTreeSet<u32>,
+    /// The user's own lists of games.
+    pub collections: Vec<Collection>,
+    /// Library groups the user has folded shut.
+    pub collapsed_groups: BTreeSet<String>,
+}
+
+/// A named list of games.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Collection {
+    pub name: String,
+    pub apps: BTreeSet<u32>,
 }
 
 impl Default for Settings {
@@ -465,14 +534,34 @@ impl Default for Settings {
             start_minimized: false,
             ui_scale: 1.0,
             skin: "steam".into(),
+            animations: true,
             show_offline_friends: true,
             download_parallelism: 16,
             launch_options: BTreeMap::new(),
+            favorites: BTreeSet::new(),
+            hidden: BTreeSet::new(),
+            collections: Vec::new(),
+            collapsed_groups: BTreeSet::new(),
         }
     }
 }
 
 impl Settings {
+    /// Adds a collection, or returns the existing one with that name.
+    pub fn collection_mut(&mut self, name: &str) -> &mut Collection {
+        let i = match self.collections.iter().position(|c| c.name == name) {
+            Some(i) => i,
+            None => {
+                self.collections.push(Collection {
+                    name: name.to_owned(),
+                    ..Default::default()
+                });
+                self.collections.len() - 1
+            }
+        };
+        &mut self.collections[i]
+    }
+
     fn path(dirs: &Dirs) -> PathBuf {
         dirs.config.join("settings.json")
     }
@@ -499,6 +588,40 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_library_prefers_an_existing_steam_install() {
+        let root = std::env::temp_dir().join(format!("stearmh-deflib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = Dirs {
+            config: root.join("c"),
+            data: root.join("d"),
+            cache: root.join("k"),
+        };
+        let (a, b) = (root.join("a/Steam"), root.join("b/Steam"));
+        std::fs::create_dir_all(b.join("steamapps")).unwrap();
+        let candidates = [a.clone(), b.clone()];
+        assert_eq!(dirs.pick_default(&candidates).path, b);
+        assert!(!a.exists(), "looking must not create other folders");
+        // Without an install, Steam's usual location is created.
+        std::fs::remove_dir_all(&b).unwrap();
+        assert_eq!(dirs.pick_default(&candidates).path, a);
+        assert!(a.join("steamapps").is_dir());
+        assert_eq!(dirs.pick_default(&[]), dirs.legacy_library());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn collections_survive_old_and_new_settings_files() {
+        let old: Settings = serde_json::from_str(r#"{"skin":"rmh"}"#).unwrap();
+        assert!(old.collections.is_empty() && old.animations);
+        let mut s = old;
+        s.collection_mut("Co-op").apps.insert(620);
+        s.collection_mut("Co-op").apps.insert(440);
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.collections.len(), 1);
+        assert_eq!(back.collections[0].apps.len(), 2);
+    }
 
     #[test]
     fn writes_steam_appid_without_overwriting() {

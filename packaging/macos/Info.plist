@@ -10,6 +10,8 @@
     <string>io.github.rmhstudios.stearmh</string>
     <key>CFBundleExecutable</key>
     <string>stearmh</string>
+    <key>CFBundleIconFile</key>
+    <string>STEArMh</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
