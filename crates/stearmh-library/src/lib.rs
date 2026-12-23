@@ -419,13 +419,16 @@ pub fn launch_spec(
     working_dir: &str,
     user_args: &str,
 ) -> Result<LaunchSpec, Error> {
-    let rel = executable.replace('\\', "/");
-    if rel.starts_with('/') || rel.split('/').any(|p| p == "..") {
+    let slashed = executable.replace('\\', "/");
+    // Some entries start with a slash or "./"; both mean the install folder.
+    let rel = slashed.trim_start_matches(['/', ' ']).trim_end();
+    let drive = cfg!(windows) && rel.contains(':');
+    if rel.is_empty() || drive || rel.split('/').any(|p| p == "..") {
         return Err(Error::Invalid(
             "launch executable escapes the install directory".into(),
         ));
     }
-    let program = install_path.join(&rel);
+    let program = install_path.join(rel);
     let wd_rel = working_dir.replace('\\', "/");
     let working_dir =
         if wd_rel.is_empty() || wd_rel.split('/').any(|p| p == "..") || wd_rel.starts_with('/') {
@@ -450,25 +453,158 @@ pub fn launch_spec(
 /// documented way to run a game outside the Steam client, so it is written
 /// (when missing) before every launch.
 pub fn launch(spec: &LaunchSpec, app_id: u32) -> Result<Child, Error> {
-    if !spec.program.is_file() {
-        return Err(Error::Invalid(format!(
-            "executable not found: {}",
-            spec.program.display()
-        )));
-    }
+    let program = resolve_program(&spec.program)?;
     write_steam_appid(spec, app_id);
-    let mut cmd = Command::new(&spec.program);
+    let mut cmd = Command::new(&program);
     cmd.args(&spec.args)
-        .current_dir(&spec.working_dir)
         .env("SteamAppId", app_id.to_string())
         .env("SteamGameId", app_id.to_string())
         .env("SteamOverlayGameId", app_id.to_string());
-    Ok(cmd.spawn()?)
+    // A wrong working folder in the game's settings must not stop it.
+    if spec.working_dir.is_dir() {
+        cmd.current_dir(&spec.working_dir);
+    } else if let Some(dir) = spec.program.parent() {
+        cmd.current_dir(dir);
+    }
+    cmd.spawn().map_err(|e| opening(&program, e))
 }
+
+/// Finds the file to start for a launch entry.
+///
+/// A launch entry on macOS usually names an application bundle, which is a
+/// folder; the program is inside it. Entries may also differ from the files
+/// on disk in upper and lower case, which matters on Linux and on some Macs.
+pub fn resolve_program(path: &Path) -> Result<PathBuf, Error> {
+    let missing = || Error::Invalid(format!("Could not find the game at {}.", path.display()));
+    let found = match std::fs::metadata(path) {
+        Ok(_) => path.to_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let bundle = path.with_file_name(format!(
+                "{}.app",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ));
+            ignoring_case(path)
+                .or_else(|| ignoring_case(&bundle))
+                .ok_or_else(missing)?
+        }
+        Err(e) => return Err(opening(path, e)),
+    };
+    let file = if found.is_dir() {
+        bundle_program(&found)?
+    } else {
+        found
+    };
+    make_runnable(&file);
+    Ok(file)
+}
+
+/// Says why a program could not be opened. A refusal is not a missing file.
+fn opening(path: &Path, e: std::io::Error) -> Error {
+    if e.kind() != std::io::ErrorKind::PermissionDenied {
+        return Error::Invalid(format!("Could not start {}: {e}", path.display()));
+    }
+    let hint = if cfg!(target_os = "macos") {
+        " In System Settings, open Privacy & Security, then Files & Folders (or Full Disk \
+         Access), and allow STEArMh. Then try again."
+    } else {
+        ""
+    };
+    Error::Invalid(format!(
+        "The system did not let STEArMh open {}.{hint}",
+        path.display()
+    ))
+}
+
+/// The path as it is spelled on disk.
+fn ignoring_case(path: &Path) -> Option<PathBuf> {
+    if path.exists() {
+        return Some(path.to_owned());
+    }
+    let dir = ignoring_case(path.parent()?)?;
+    let name = path.file_name()?.to_string_lossy().to_lowercase();
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().to_lowercase() == name)
+        .map(|e| e.path())
+}
+
+/// The program inside an application bundle.
+fn bundle_program(bundle: &Path) -> Result<PathBuf, Error> {
+    let dir = bundle.join("Contents/MacOS");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                Error::Invalid(format!("There is no program in {}.", bundle.display()))
+            }
+            _ => opening(&dir, e),
+        })?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    files.sort();
+    let info = std::fs::read(bundle.join("Contents/Info.plist")).unwrap_or_default();
+    let named = |name: &str| files.iter().find(|f| f.file_name() == Some(name.as_ref()));
+    let declared = plist_string(&info, "CFBundleExecutable");
+    let stem = bundle.file_stem().unwrap_or_default().to_string_lossy();
+    declared
+        .as_deref()
+        .and_then(named)
+        // A binary Info.plist still holds the name as plain text.
+        .or_else(|| {
+            let mut hits = files.iter().filter(|f| {
+                let name = f.file_name().unwrap_or_default().to_string_lossy();
+                let name = name.as_bytes();
+                info.starts_with(b"bplist") && info.windows(name.len()).any(|w| w == name)
+            });
+            hits.next().filter(|_| hits.next().is_none())
+        })
+        .or_else(|| named(&stem))
+        .or_else(|| files.iter().find(|f| f.extension().is_none()))
+        .or(files.first())
+        .cloned()
+        .ok_or_else(|| Error::Invalid(format!("There is no program in {}.", bundle.display())))
+}
+
+/// A string from an XML property list.
+fn plist_string(plist: &[u8], key: &str) -> Option<String> {
+    let text = std::str::from_utf8(plist).ok()?;
+    let rest = text.split_once(&format!("<key>{key}</key>"))?.1;
+    let value = rest.split_once("<string>")?.1.split_once("</string>")?.0;
+    let value = value
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&");
+    Some(value.trim().to_owned())
+}
+
+/// Marks a game's program as one that may run, if that got lost in a copy.
+#[cfg(unix)]
+fn make_runnable(file: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = std::fs::metadata(file) else {
+        return;
+    };
+    let mode = meta.permissions().mode();
+    if mode & 0o111 == 0 {
+        let run = std::fs::Permissions::from_mode(mode | ((mode & 0o444) >> 2));
+        if let Err(e) = std::fs::set_permissions(file, run) {
+            tracing::warn!("could not make {} runnable: {e}", file.display());
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn make_runnable(_file: &Path) {}
 
 /// Writes `steam_appid.txt` into the game's working directory and next to its
 /// executable, where the Steamworks library looks for it. Existing files are
-/// left alone; failures are logged, since the game may still start.
+/// left alone; failures are logged, since the game may still start. Nothing is
+/// written inside a macOS application: that breaks its signature, and the
+/// system asks the user about it. `SteamAppId` is in the environment anyway.
 fn write_steam_appid(spec: &LaunchSpec, app_id: u32) {
     let mut dirs = vec![spec.working_dir.clone()];
     if let Some(parent) = spec.program.parent()
@@ -476,7 +612,11 @@ fn write_steam_appid(spec: &LaunchSpec, app_id: u32) {
     {
         dirs.push(parent.to_owned());
     }
-    for dir in dirs {
+    let in_bundle = |d: &Path| {
+        d.ancestors()
+            .any(|a| a.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")))
+    };
+    for dir in dirs.into_iter().filter(|d| !in_bundle(d)) {
         let path = dir.join("steam_appid.txt");
         if path.exists() {
             continue;
@@ -713,5 +853,80 @@ mod tests {
         assert_eq!(spec.working_dir, Path::new("/games/x/bin"));
         assert_eq!(spec.args, vec!["-a", "-b"]);
         assert!(launch_spec(Path::new("/games/x"), "../../bin/sh", "", "", "").is_err());
+        let spec = launch_spec(Path::new("/games/x"), "/Game.app", "", "", "").unwrap();
+        assert_eq!(spec.program, Path::new("/games/x/Game.app"));
+    }
+
+    fn bundle(root: &Path, name: &str, info: &[u8], files: &[&str]) -> PathBuf {
+        let app = root.join(name);
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        std::fs::write(app.join("Contents/Info.plist"), info).unwrap();
+        for f in files {
+            std::fs::write(app.join("Contents/MacOS").join(f), "#!/bin/sh\nexit 0\n").unwrap();
+        }
+        app
+    }
+
+    #[test]
+    fn the_program_inside_a_mac_application_is_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let xml = b"<plist><dict><key>CFBundleName</key><string>X</string>\
+            <key>CFBundleExecutable</key>\n<string>Tom &amp; Co</string></dict></plist>";
+        let a = bundle(tmp.path(), "A.app", xml, &["Helper", "Tom & Co"]);
+        assert!(resolve_program(&a).unwrap().ends_with("MacOS/Tom & Co"));
+        let binary = b"bplist00\xd1\x01\x02_CFBundleExecutableTRun2";
+        let b = bundle(tmp.path(), "B.app", binary, &["Helper", "Run2"]);
+        assert!(resolve_program(&b).unwrap().ends_with("MacOS/Run2"));
+        let c = bundle(tmp.path(), "C.app", b"", &["C", "crash"]);
+        assert!(resolve_program(&c).unwrap().ends_with("MacOS/C"));
+        // The entry may leave the ending out.
+        assert!(
+            resolve_program(&tmp.path().join("C"))
+                .unwrap()
+                .ends_with("MacOS/C")
+        );
+        std::fs::create_dir_all(tmp.path().join("Empty.app")).unwrap();
+        assert!(resolve_program(&tmp.path().join("Empty.app")).is_err());
+    }
+
+    #[test]
+    fn spelling_may_differ_in_case() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("Bin")).unwrap();
+        std::fs::write(tmp.path().join("Bin/Game.sh"), "").unwrap();
+        assert!(
+            resolve_program(&tmp.path().join("bin/game.SH"))
+                .unwrap()
+                .is_file()
+        );
+        let e = resolve_program(&tmp.path().join("bin/other")).unwrap_err();
+        assert!(e.to_string().contains("Could not find"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_mac_application_starts_and_is_left_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        // Written without the permission to run, as after some copies.
+        let app = bundle(tmp.path(), "Game.app", b"", &["Game"]);
+        let spec = launch_spec(tmp.path(), "Game.app", "", "missing", "").unwrap();
+        assert!(launch(&spec, 620).unwrap().wait().unwrap().success());
+        let program = app.join("Contents/MacOS/Game");
+        let mode = std::fs::metadata(&program).unwrap().permissions().mode();
+        assert_ne!(mode & 0o100, 0);
+
+        let inner = launch_spec(tmp.path(), "Game.app/Contents/MacOS/Game", "", "", "").unwrap();
+        assert!(launch(&inner, 620).unwrap().wait().unwrap().success());
+        assert!(!app.join("Contents/MacOS/steam_appid.txt").exists());
+    }
+
+    #[test]
+    fn a_refusal_is_not_called_missing() {
+        let e = opening(
+            Path::new("/g/Game"),
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        );
+        assert!(e.to_string().contains("did not let STEArMh open /g/Game"));
     }
 }
