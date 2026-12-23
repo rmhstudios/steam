@@ -10,8 +10,9 @@ use stearmh_steam::apps::art;
 use stearmh_steam::content::Phase;
 use stearmh_steam::game::{Achievement, NewsItem, Pin, Playtime};
 
-use super::library::{self, Fit, paint_art};
+use super::library;
 use crate::app::{ProfileSection, StearmhApp, fraction};
+use crate::art::{Art, Fit, paint_art, preload};
 use crate::backend::Command;
 use crate::fonts::{RichWeight, Weight, font};
 use crate::icons::{self, Icon};
@@ -39,26 +40,59 @@ pub fn show(app: &mut StearmhApp, ui: &mut Ui, app_id: u32) {
 
 // --- Hero ------------------------------------------------------------------------
 
-fn hero(app: &StearmhApp, ui: &mut Ui, app_id: u32) {
+/// The addresses to try for a game's hero image.
+fn hero_urls(app: &StearmhApp, app_id: u32) -> Vec<String> {
+    let branding = app.library.branding.get(&app_id);
+    let known = app.library.assets.get(&app_id);
+    branding
+        .and_then(|b| b.hero.clone())
+        .into_iter()
+        .chain(known.and_then(|a| a.hero.clone()))
+        .chain([art::hero(app_id)])
+        .collect()
+}
+
+/// The addresses to try for a game's logo.
+fn logo_urls(app: &StearmhApp, app_id: u32) -> Vec<String> {
+    let branding = app.library.branding.get(&app_id);
+    branding
+        .and_then(|b| b.logo.clone())
+        .into_iter()
+        .chain([art::logo(app_id)])
+        .collect()
+}
+
+/// Loads what the pages of the games the user is about to open need.
+pub fn prepare(app: &mut StearmhApp, ctx: &egui::Context) {
+    for app_id in app.intent.wanted() {
+        app.want_game_page(app_id);
+        if !app.branding_settled(ctx, app_id) {
+            continue;
+        }
+        let hero = preload(ctx, &hero_urls(app, app_id));
+        let logo = preload(ctx, &logo_urls(app, app_id));
+        if hero && logo {
+            app.intent.done(app_id);
+        }
+    }
+}
+
+fn hero(app: &mut StearmhApp, ui: &mut Ui, app_id: u32) {
     let pal = theme::p();
     let w = ui.available_width();
     // `--header-height: 24vw`, within sensible limits.
     let h = (w * 0.32).clamp(200.0, 380.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
-    let page = app.library.pages.get(&app_id);
-    // Shown until (or instead of) the artwork.
-    theme::gradient(ui.painter(), rect, pal.hero_top, pal.game_bar, false);
-    let known = app.library.assets.get(&app_id);
-    let heroes: Vec<String> = page
-        .and_then(|p| p.branding.hero.clone())
-        .into_iter()
-        .chain(known.and_then(|a| a.hero.clone()))
-        .chain([art::hero(app_id)])
-        .collect();
-    paint_art(ui, &heroes, rect, 0, Fit::Cover);
+    let settled = app.branding_settled(ui.ctx(), app_id);
+    let art = Art::find(ui, &hero_urls(app, app_id));
+    if !art.covers() {
+        // Shown until (or instead of) the artwork.
+        theme::gradient(ui.painter(), rect, pal.hero_top, pal.game_bar, false);
+    }
+    art.paint(ui, rect, 0, Fit::Cover);
     // The artwork fades into the bar below it.
     theme::gradient(
         ui.painter(),
@@ -71,7 +105,8 @@ fn hero(app: &StearmhApp, ui: &mut Ui, app_id: u32) {
 
     // `.BoxSizerContainer`: the logo's area is inset by 16px and 26px.
     let area = rect.shrink2(Vec2::new(26.0, 16.0));
-    let place = page.map(|p| p.branding.placement).unwrap_or_default();
+    let branding = app.library.branding.get(&app_id);
+    let place = branding.map(|b| b.placement).unwrap_or_default();
     let align = |pin| match pin {
         Pin::Start => egui::Align::Min,
         Pin::Center => egui::Align::Center,
@@ -82,12 +117,15 @@ fn hero(app: &StearmhApp, ui: &mut Ui, app_id: u32) {
         Vec2::new(area.width() * place.width, area.height() * place.height),
         area,
     );
-    let logos: Vec<String> = page
-        .and_then(|p| p.branding.logo.clone())
-        .into_iter()
-        .chain([art::logo(app_id)])
-        .collect();
-    if !paint_art(ui, &logos, frame, 0, Fit::Contain(anchor)) {
+    if !settled {
+        // Where the logo goes is not known yet; do not make it jump.
+        return;
+    }
+    let logo = Art::find(ui, &logo_urls(app, app_id));
+    logo.paint(ui, frame, 0, Fit::Contain(anchor));
+    // The name stands in for a logo that does not exist, not for one that is
+    // on its way.
+    if logo.missing() {
         let name = app.game_name(app_id);
         let painter = ui.painter().with_clip_rect(area);
         let at = area.left_bottom() - Vec2::new(0.0, 8.0);
@@ -101,7 +139,6 @@ fn hero(app: &StearmhApp, ui: &mut Ui, app_id: u32) {
         );
         painter.text(at, Align2::LEFT_BOTTOM, &name, f, pal.on_art);
     }
-    let _ = resp;
 }
 
 // --- Play bar ----------------------------------------------------------------------

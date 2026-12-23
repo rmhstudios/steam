@@ -199,7 +199,10 @@ impl GameSort {
 /// Details of one game, filled in as they arrive.
 #[derive(Default)]
 pub struct GamePage {
-    pub branding: Branding,
+    /// When its artwork was asked for, until the answer is in.
+    asked: Option<f64>,
+    /// Whether it was loaded, and is still up to date.
+    requested: bool,
     pub dlc: Vec<u32>,
     pub news: Option<Result<Vec<NewsItem>, String>>,
     pub friends: Option<FriendsWhoPlay>,
@@ -225,6 +228,8 @@ pub struct LibraryUi {
     assets_asked: HashSet<u32>,
     /// What the visited game pages show.
     pub pages: HashMap<u32, GamePage>,
+    /// Hero and logo of games, kept for as long as the app runs.
+    pub branding: HashMap<u32, Branding>,
     /// The "New collection" dialog: the typed name and the game to add.
     pub new_collection: Option<(String, Option<u32>)>,
     /// The "Rename collection" dialog: the old and new names.
@@ -289,6 +294,8 @@ pub struct StearmhApp {
     pub forward: Vec<Location>,
     pub store: StoreUi,
     pub library: LibraryUi,
+    /// Games about to be opened.
+    pub intent: crate::art::Intent,
     pub profiles: ProfileUi,
     pub community: CommunityUi,
     pub friends: FriendsUi,
@@ -430,6 +437,7 @@ impl StearmhApp {
             forward: Vec::new(),
             store: StoreUi::default(),
             library: LibraryUi::default(),
+            intent: crate::art::Intent::default(),
             profiles: ProfileUi::default(),
             community: CommunityUi::default(),
             friends: FriendsUi::default(),
@@ -679,10 +687,30 @@ impl StearmhApp {
 
     /// Starts loading a game page's details on the first visit.
     pub fn want_game_page(&mut self, app_id: u32) {
-        if let std::collections::hash_map::Entry::Vacant(e) = self.library.pages.entry(app_id) {
-            e.insert(GamePage::default());
-            self.send(Command::LoadGame(app_id));
+        let known = self.library.pages.get(&app_id);
+        if known.is_some_and(|p| p.requested) {
+            return;
         }
+        // A page that is out of date keeps showing what it has meanwhile.
+        let page = self.library.pages.entry(app_id).or_default();
+        page.requested = true;
+        self.send(Command::LoadGame(app_id));
+    }
+
+    /// Whether a game's own artwork is known, or has been waited for long
+    /// enough to go on without it.
+    pub fn branding_settled(&mut self, ctx: &egui::Context, app_id: u32) -> bool {
+        const PATIENCE: f64 = 1.2;
+        if self.library.branding.contains_key(&app_id) {
+            return true;
+        }
+        let now = ctx.input(|i| i.time);
+        let page = self.library.pages.entry(app_id).or_default();
+        let waited = now - *page.asked.get_or_insert(now);
+        if waited < PATIENCE {
+            ctx.request_repaint_after(Duration::from_secs_f64(PATIENCE - waited));
+        }
+        waited >= PATIENCE
     }
 
     /// Asks the store for artwork names of any app not asked about yet.
@@ -870,8 +898,8 @@ impl StearmhApp {
                     let page = self.library.pages.entry(app_id).or_default();
                     match part {
                         GamePart::Branding(b, dlc) => {
-                            page.branding = *b;
                             page.dlc = dlc;
+                            self.library.branding.insert(app_id, *b);
                         }
                         GamePart::News(n) => page.news = Some(n),
                         GamePart::Friends(f) => page.friends = Some(f),
@@ -882,7 +910,9 @@ impl StearmhApp {
                 Update::OwnedGames(games) => {
                     // Signing in or finishing a game changes what game pages
                     // show, so they load afresh on their next visit.
-                    self.library.pages.clear();
+                    for page in self.library.pages.values_mut() {
+                        page.requested = false;
+                    }
                     self.want_assets(games.iter().map(|g| g.app_id).collect::<Vec<_>>());
                     self.library.owned = games;
                     self.library.owned_loaded = true;
@@ -1373,6 +1403,7 @@ impl eframe::App for StearmhApp {
             return;
         }
         self.prewarm(&ctx, frame);
+        views::game::prepare(self, &ctx);
 
         self.menu_bar(ui);
         views::nav::bar(self, ui);

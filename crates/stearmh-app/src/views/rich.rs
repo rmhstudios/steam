@@ -3,7 +3,7 @@
 use eframe::egui::{self, Color32, RichText, Sense, Ui, Vec2};
 use stearmh_steam::html::{Span, Style};
 
-use super::library::{Fit, paint_art};
+use crate::art::{Fit, paint_art};
 use crate::fonts::RichWeight;
 use crate::theme;
 
@@ -79,16 +79,14 @@ fn words(text: &str, style: Style, size: f32, color: Color32, link: bool) -> egu
     let pal = theme::p();
     let mut t = RichText::new(text);
     t = match style.heading {
-        1 => t.size(size + 5.0).color(pal.accent),
-        2 => t.size(size + 3.0).color(pal.accent),
-        3 => t.size(size + 1.0).color(pal.accent),
-        _ => t.size(size).color(if link {
-            pal.text_bright
-        } else if style.quiet {
-            pal.text_dim
-        } else {
-            color
-        }),
+        // The address after a link is small print.
+        _ if style.quiet => t.size(size * 0.77).color(pal.text_dim),
+        n @ 1..=3 => t
+            .size(size + [5.0, 3.0, 1.0][usize::from(n) - 1])
+            .color(if link { pal.text_bright } else { pal.accent }),
+        _ => t
+            .size(size)
+            .color(if link { pal.text_bright } else { color }),
     };
     if style.bold {
         t = t.medium();

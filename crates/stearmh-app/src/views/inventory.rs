@@ -5,10 +5,10 @@ use eframe::egui::{
 };
 use stearmh_steam::profile::{InventoryApp, Item, Profile};
 
-use super::library::{Fit, paint_art};
 use super::profile::{columns, hand, look, nothing, radius, rgb};
 use super::rich;
 use crate::app::{InventoryUi, StearmhApp, Tab};
+use crate::art::{Fit, paint_art};
 use crate::backend::ProfileRequest;
 use crate::fonts::{RichWeight, Weight, font};
 use crate::theme;

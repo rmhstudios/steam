@@ -2,8 +2,9 @@
 
 use eframe::egui::{self, Margin, RichText, ScrollArea, Sense, Vec2};
 
-use super::library::{self, Fit, paint_art};
+use super::library;
 use crate::app::StearmhApp;
+use crate::art::{Fit, paint_art};
 use crate::backend::Command;
 use crate::fonts::RichWeight;
 use crate::theme;

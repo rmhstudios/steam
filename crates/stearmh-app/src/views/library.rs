@@ -10,6 +10,7 @@ use eframe::egui::{
 use stearmh_steam::apps::art;
 
 use crate::app::{GameSort, LibraryPage, StearmhApp, Tab, fraction};
+use crate::art::{Art, Fit, paint_art, preload};
 use crate::backend::Command;
 use crate::fonts::{RichWeight, Weight, font};
 use crate::icons::{self, Icon};
@@ -352,6 +353,9 @@ fn game_row(app: &mut StearmhApp, ui: &mut Ui, e: &Entry, size: Vec2) {
     let menu_open = resp.context_menu_opened();
     let t = theme::hover_amount(ui, resp.id, resp.hovered() || menu_open);
     let radius = pal.widget_radius.min(8);
+    if resp.hovered() || resp.has_focus() {
+        app.intent.over(ui.ctx(), e.app_id);
+    }
     if selected {
         ui.painter().rect_filled(rect, radius, pal.sidebar_selected);
     } else if t > 0.0 {
@@ -581,74 +585,6 @@ fn collection_menu(app: &mut StearmhApp, ui: &mut Ui, name: &str) {
 
 // --- Artwork -------------------------------------------------------------------
 
-/// How a picture fills its frame.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Fit {
-    /// Fill it, cutting off what does not fit.
-    Cover,
-    /// Show all of it, aligned within the frame.
-    Contain(Align2),
-}
-
-/// Paints the first of `urls` that exists; returns whether anything was
-/// drawn. A picture fades in when it arrives, and the next address is only
-/// tried once the one before it has failed.
-pub fn paint_art(
-    ui: &Ui,
-    urls: &[String],
-    rect: Rect,
-    radius: impl Into<egui::CornerRadius>,
-    fit: Fit,
-) -> bool {
-    let radius = radius.into();
-    for url in urls {
-        let image = egui::Image::new(url.as_str());
-        let fade = egui::Id::unique(("art", url));
-        match image.load_for_size(ui.ctx(), rect.size()) {
-            Ok(egui::load::TexturePoll::Ready { texture }) => {
-                crate::images::touch(ui.ctx(), url);
-                let t = ui
-                    .ctx()
-                    .animate_bool_with_time(fade, true, theme::motion().menu);
-                let size = texture.size;
-                if size.x <= 0.0 || size.y <= 0.0 {
-                    return false;
-                }
-                let (target, uv) = match fit {
-                    Fit::Cover => {
-                        let scale = (rect.width() / size.x).max(rect.height() / size.y);
-                        let part = rect.size() / (size * scale);
-                        (
-                            rect,
-                            Rect::from_center_size(pos2(0.5, 0.5), part.min(Vec2::splat(1.0))),
-                        )
-                    }
-                    Fit::Contain(align) => {
-                        let scale = (rect.width() / size.x).min(rect.height() / size.y);
-                        (
-                            align.align_size_within_rect(size * scale, rect),
-                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                        )
-                    }
-                };
-                image
-                    .uv(uv)
-                    .corner_radius(radius)
-                    .tint(Color32::from_white_alpha((255.0 * t) as u8))
-                    .paint_at(ui, target);
-                return true;
-            }
-            Ok(egui::load::TexturePoll::Pending { .. }) => {
-                ui.ctx()
-                    .animate_bool_with_time(fade, false, theme::motion().menu);
-                return false;
-            }
-            Err(_) => {}
-        }
-    }
-    false
-}
-
 /// The addresses to try for a game's portrait capsule.
 fn portrait_urls(app: &StearmhApp, app_id: u32) -> Vec<String> {
     let known = app.library.assets.get(&app_id);
@@ -695,8 +631,11 @@ fn capsule(app: &mut StearmhApp, ui: &mut Ui, e: &Entry, w: f32) {
         ui.painter()
             .add(theme::shadow_shape(rect, radius, 1.0 + 2.0 * t));
     }
-    let portrait = portrait_urls(app, e.app_id);
-    if !paint_art(ui, &portrait, rect, radius, Fit::Cover) {
+    if resp.hovered() || resp.has_focus() {
+        app.intent.over(ui.ctx(), e.app_id);
+    }
+    let portrait = Art::find(ui, &portrait_urls(app, e.app_id));
+    if !portrait.covers() {
         // Steam's placeholder: a gradient with the wide artwork, if there is
         // any, and the title.
         theme::rounded_gradient(
@@ -710,8 +649,8 @@ fn capsule(app: &mut StearmhApp, ui: &mut Ui, e: &Entry, w: f32) {
             rect.min + Vec2::new(0.0, rect.height() * 0.22),
             Vec2::new(rect.width(), rect.width() * 215.0 / 460.0),
         );
-        let has_banner = failed(ui, &portrait)
-            && paint_art(ui, &header_urls(app, e.app_id), banner, 0, Fit::Cover);
+        let has_banner =
+            portrait.missing() && paint_art(ui, &header_urls(app, e.app_id), banner, 0, Fit::Cover);
         let title = ui.painter().layout(
             e.name.clone(),
             font(14.0, Weight::Medium),
@@ -729,6 +668,7 @@ fn capsule(app: &mut StearmhApp, ui: &mut Ui, e: &Entry, w: f32) {
             pal.text,
         );
     }
+    portrait.paint(ui, rect, radius, Fit::Cover);
     if let Some(d) = app.downloads.get(&e.app_id).filter(|d| !d.finished) {
         let strip = rect.with_min_y(rect.bottom() - 26.0);
         ui.painter().rect_filled(
@@ -772,15 +712,6 @@ fn capsule(app: &mut StearmhApp, ui: &mut Ui, e: &Entry, w: f32) {
         .on_hover_text(&e.name);
 }
 
-/// Whether every address has been tried without success.
-fn failed(ui: &Ui, urls: &[String]) -> bool {
-    urls.iter().all(|u| {
-        egui::Image::new(u.as_str())
-            .load_for_size(ui.ctx(), Vec2::splat(100.0))
-            .is_err()
-    })
-}
-
 // --- Pages ---------------------------------------------------------------------
 
 fn page_frame<R>(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui) -> R) {
@@ -821,6 +752,13 @@ fn grid(app: &mut StearmhApp, ui: &mut Ui, games: &[&Entry]) {
                 }
             });
         } else {
+            // The next rows are loaded before they scroll into view.
+            let near = ui.clip_rect().expand2(Vec2::new(0.0, w * 3.0));
+            if near.intersects(rect) {
+                for e in row {
+                    preload(ui.ctx(), &portrait_urls(app, e.app_id));
+                }
+            }
             ui.allocate_space(rect.size());
         }
     }
