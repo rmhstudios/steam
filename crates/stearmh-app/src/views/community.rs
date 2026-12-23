@@ -8,10 +8,10 @@ use eframe::egui::{
 use stearmh_steam::community::{Card, Hub};
 use stearmh_steam::profile::Picture;
 
-use super::library::{Fit, paint_art};
 use super::profile::{columns, hand, link, look, panel, radius, tab, tile, tile_with, verdict};
 use super::rich;
 use crate::app::{CommunitySection, StearmhApp, Tab};
+use crate::art::{Fit, paint_art};
 use crate::backend::Command;
 use crate::fonts::{RichWeight, Weight, font};
 use crate::icons::{self, Icon};

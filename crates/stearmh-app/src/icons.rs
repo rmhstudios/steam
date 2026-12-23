@@ -25,6 +25,7 @@ pub enum Icon {
     Trophy,
     Clock,
     Calendar,
+    Star,
     ThumbUp,
     ThumbDown,
     Comment,
@@ -50,6 +51,16 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
     };
     match icon {
+        Icon::Star => {
+            let tip = |i: usize, r: f32| {
+                let (sin, cos) = (i as f32 * TAU / 10.0).sin_cos();
+                at(8.0 + sin * r, 8.6 - cos * r)
+            };
+            for i in (0..10).step_by(2) {
+                let inner = [tip(i + 9, 3.2), tip(i + 1, 3.2)];
+                fill(vec![at(8.0, 8.6), inner[0], tip(i, 7.6), inner[1]]);
+            }
+        }
         Icon::Back => {
             line(vec![at(7.5, 3.0), at(2.5, 8.0), at(7.5, 13.0)]);
             line(vec![at(2.8, 8.0), at(14.0, 8.0)]);

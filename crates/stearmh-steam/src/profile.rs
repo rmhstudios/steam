@@ -10,9 +10,10 @@ use scraper::{ElementRef, Html};
 use crate::Error;
 use crate::SteamId;
 use crate::html::{
-    Span, all, background, has, href, href_of, number, one, own_text, percent, plain, rich, squash,
-    src, src_of, text, text_of,
+    Span, all, background, has, href, href_of, https, number, one, own_text, percent, plain, rich,
+    squash, src, src_of, text, text_of,
 };
+use crate::profile_theme::{Rgba, Theme};
 
 /// A picture that may lead somewhere.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -25,6 +26,45 @@ pub struct Picture {
     pub video: bool,
     pub votes: u64,
     pub comments: u64,
+    pub favorites: u64,
+    /// The widest it is shown, for one that is tall.
+    pub max_width: Option<u16>,
+}
+
+/// A guide or a workshop item.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Submission {
+    pub picture: Picture,
+    pub about: Vec<Span>,
+    /// "Created by - …"
+    pub authors: Vec<Span>,
+    /// The game it is for: its icon and name.
+    pub app: Option<Picture>,
+    /// "1,879 ratings", and the stars as a picture.
+    pub rating: String,
+    pub stars: String,
+}
+
+/// "Steam Replay": what someone played in a year.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Replay {
+    pub url: Option<String>,
+    /// The colours behind it, from one corner to the other.
+    pub colors: Vec<Rgba>,
+    /// The large number and its label, then the others.
+    pub numbers: Vec<(String, String)>,
+    /// The games played most, with the part of the time as their title.
+    pub games: Vec<Picture>,
+}
+
+/// The picture behind a profile.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Backdrop {
+    pub src: String,
+    /// It spans the window when that is wider than the picture.
+    pub full_width: bool,
+    /// The first picture of a moving background, which is always 1920 wide.
+    pub moving: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -39,6 +79,8 @@ pub struct Badge {
 /// A game someone plays, with their progress.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GameCard {
+    /// A favourite or reviewed game, whose name is written large.
+    pub featured: bool,
     pub name: String,
     pub url: Option<String>,
     pub capsule: String,
@@ -47,6 +89,8 @@ pub struct GameCard {
     pub badge: Option<Badge>,
     /// Label such as "65 / 641 Achievements" and the fraction done.
     pub achievements: Option<(String, f32)>,
+    /// "22 Rare"
+    pub rare: String,
     pub icons: Vec<String>,
     /// How many achievements are not pictured, as "+60".
     pub more: String,
@@ -62,7 +106,12 @@ pub enum GridKind {
     Header,
     Square,
     Achievement,
+    /// Profile awards; the title is how many there are.
+    Award,
 }
+
+/// A number, its label and where it leads.
+pub type Stat = (String, String, Option<String>);
 
 /// A part of a showcase.
 #[derive(Debug, Clone, PartialEq)]
@@ -70,9 +119,11 @@ pub enum Block {
     Text(Vec<Span>),
     Caption(String),
     /// Large numbers with a label and a link.
-    Stats(Vec<(String, String, Option<String>)>),
+    Stats(Vec<Stat>),
     /// One large picture with smaller ones beside it.
     Gallery {
+        /// Only the large picture, at its own size.
+        single: bool,
         main: Option<Picture>,
         small: Vec<Picture>,
         more: Option<(String, Option<String>)>,
@@ -81,15 +132,26 @@ pub enum Block {
     Game(Box<GameCard>),
     Group {
         name: String,
+        /// "Public Group".
+        kind: String,
         avatar: String,
         url: Option<String>,
         about: String,
+        stats: Vec<Stat>,
     },
-    /// A picture with a title and a description.
-    Entry {
-        picture: Picture,
-        about: Vec<Span>,
+    /// A shaded box around other blocks.
+    Boxed(Vec<Block>),
+    /// Whose workshop or guides these are.
+    Owner {
+        name: String,
+        avatar: String,
+        url: Option<String>,
     },
+    /// A guide or workshop item, with its description.
+    Entry(Box<Submission>),
+    /// Their own guides, two in a row.
+    Guides(Vec<Submission>),
+    Replay(Box<Replay>),
     /// Pictures drawn on top of each other.
     Layers(Vec<String>),
 }
@@ -181,7 +243,8 @@ pub struct Profile {
     pub flag: Option<String>,
     pub avatar: String,
     pub avatar_frame: Option<String>,
-    pub background: Option<String>,
+    pub background: Option<Backdrop>,
+    pub theme: Theme,
     pub summary: Vec<Span>,
     pub level: Option<u32>,
     pub badge: Option<Badge>,
@@ -192,7 +255,8 @@ pub struct Profile {
     /// "This profile is private."
     pub private: Option<String>,
     pub bans: Vec<String>,
-    pub valve_employee: bool,
+    /// Steam's words of caution on the profiles of Valve's own people.
+    pub notice: Option<String>,
     pub showcases: Vec<Showcase>,
     pub counts: Vec<Count>,
     pub groups_total: String,
@@ -277,7 +341,16 @@ pub fn parse(html: &str) -> Result<Profile, Error> {
         flag: location.and_then(|l| src_of(l, "img")),
         avatar,
         avatar_frame: frame_src,
-        background: one(root, ".no_header.has_profile_background").and_then(background),
+        background: backdrop(root),
+        theme: Theme::of(
+            one(root, "body")
+                .and_then(|b| b.value().attr("class"))
+                .unwrap_or_default(),
+            &all(root, "style")
+                .into_iter()
+                .flat_map(|s| s.text())
+                .collect::<String>(),
+        ),
         summary: one(header, ".profile_summary")
             .map(rich)
             .unwrap_or_default(),
@@ -297,7 +370,7 @@ pub fn parse(html: &str) -> Result<Profile, Error> {
             .into_iter()
             .map(|b| text(b).replace(" | Info", ""))
             .collect(),
-        valve_employee: one(header, ".profile_header_valve_employee").is_some(),
+        notice: one(root, ".profile_header_valve_employee").map(text),
         showcases: all(root, ".profile_customization")
             .into_iter()
             .chain(
@@ -338,6 +411,25 @@ pub fn parse(html: &str) -> Result<Profile, Error> {
             list: comments(c),
         }),
         can_comment: one(root, ".commentthread_entry").is_some(),
+    })
+}
+
+fn backdrop(root: ElementRef<'_>) -> Option<Backdrop> {
+    let page = one(root, ".no_header.profile_page")?;
+    let full_width = has(page, "full_width_background");
+    if let Some(src) = background(page) {
+        return Some(Backdrop {
+            src,
+            full_width,
+            moving: false,
+        });
+    }
+    // A moving background is a film; its poster is its first picture.
+    let film = one(page, ".profile_animated_background video")?;
+    Some(Backdrop {
+        src: https(film.value().attr("poster")?)?,
+        full_width,
+        moving: true,
     })
 }
 
@@ -424,7 +516,17 @@ fn showcase(z: ElementRef<'_>) -> Option<Showcase> {
         ".profile_customization_header, .profile_recentgame_header",
     ) {
         out.note = text_of(h, ".recentgame_recentplaytime");
-        out.title = text(h).replace(&out.note, "").trim().to_owned();
+        // Artwork showcases do not show their title.
+        if !has(z, "myart") {
+            out.title = text(h).replace(&out.note, "").trim().to_owned();
+        }
+    }
+    if let Some(h) = one(z, ".myworkshop_showcase_header") {
+        out.blocks.push(Block::Owner {
+            name: text_of(h, ".myworkshop_playerName"),
+            avatar: src_of(h, "img").unwrap_or_default(),
+            url: href_of(h, "a"),
+        });
     }
     let body = one(z, ".profile_customization_block")?;
     blocks(body, &mut out.blocks, 0);
@@ -474,6 +576,12 @@ fn picture(el: ElementRef<'_>) -> Option<Picture> {
         video: imgs.iter().any(|i| has(*i, "play_video_icon")),
         votes: stat("Up Votes"),
         comments: stat("Comments"),
+        favorites: stat("Favorites"),
+        max_width: shown
+            .value()
+            .attr("style")
+            .and_then(|s| s.split_once("max-width:"))
+            .and_then(|(_, v)| v.trim().split_once("px")?.0.parse().ok()),
     })
 }
 
@@ -492,28 +600,44 @@ fn blocks(el: ElementRef<'_>, out: &mut Vec<Block>, depth: u32) {
     }
     for child in el.children().filter_map(ElementRef::wrap) {
         let is = |c: &str| has(child, c);
-        if is("showcase_stat") {
-            let stat = (
-                text_of(child, ".value"),
-                text_of(child, ".label"),
-                href(child),
-            );
+        if is("showcase_content_bg") {
+            // Text sits right in the box; anything else is read piece by piece.
+            let mut inner = Vec::new();
+            if is("showcase_notes") {
+                let spans = rich(child);
+                if !spans.is_empty() {
+                    inner.push(Block::Text(spans));
+                }
+            } else {
+                blocks(child, &mut inner, depth + 1);
+            }
+            if !inner.is_empty() {
+                out.push(Block::Boxed(inner));
+            }
+        } else if is("showcase_stat") {
+            let stat = stat(child);
             match out.last_mut() {
                 Some(Block::Stats(list)) => list.push(stat),
                 _ => out.push(Block::Stats(vec![stat])),
             }
         } else if is("screenshot_showcase") {
             out.push(gallery(child));
-        } else if is("recent_game") || is("favoritegame_showcase") {
+        } else if is("recent_game") {
             let card = game_card(child);
             if !card.capsule.is_empty() || !card.name.is_empty() {
-                out.push(Block::Game(Box::new(card)));
+                out.push(Block::Boxed(vec![Block::Game(Box::new(card))]));
             }
-            if is("favoritegame_showcase") {
-                for row in all(child, ".showcase_stats_row") {
-                    blocks(row, out, depth + 1);
-                }
-            }
+        } else if is("favoritegame_showcase_game") || is("game_info_stats") {
+            // A favourite game: its name and numbers in one box, then what has
+            // been achieved.
+            out.push(Block::Game(Box::new(game_card(child))));
+        } else if is("showcase_award") {
+            let award = src_of(child, "img").map(|src| Picture {
+                src,
+                title: text_of(child, ".showcase_award_count"),
+                ..Default::default()
+            });
+            grid(out, GridKind::Award, award);
         } else if is("item_showcase_item") {
             grid(out, GridKind::Item, picture(child));
         } else if is("showcase_badge") {
@@ -521,7 +645,14 @@ fn blocks(el: ElementRef<'_>, out: &mut Vec<Block>, depth: u32) {
         } else if is("showcase_gamecollector_game") {
             grid(out, GridKind::Capsule, picture(child));
         } else if is("showcase_achievement") {
-            grid(out, GridKind::Achievement, picture(child));
+            // Rare ones shine in gold.
+            let p = picture(child).map(|mut p| {
+                if is("rare") {
+                    p.border = Some(0xff_b84e);
+                }
+                p
+            });
+            grid(out, GridKind::Achievement, p);
         } else if is("showcase_achievementscompletionist_game") {
             let p = picture(child).map(|mut p| {
                 p.title = [
@@ -539,24 +670,30 @@ fn blocks(el: ElementRef<'_>, out: &mut Vec<Block>, depth: u32) {
             grid(out, GridKind::Square, picture(child));
         } else if is("favoritegroup_showcase_group") {
             out.push(Block::Group {
-                name: text_of(child, ".favoritegroup_namerow"),
+                name: text_of(child, ".favoritegroup_name"),
+                kind: one(child, ".favoritegroup_namerow")
+                    .map(own_text)
+                    .unwrap_or_default()
+                    .trim_start_matches(['-', ' '])
+                    .to_owned(),
                 avatar: src_of(child, "img").unwrap_or_default(),
                 url: href_of(child, "a"),
                 about: text_of(child, ".favoritegroup_description"),
+                stats: all(child, ".showcase_stat").into_iter().map(stat).collect(),
             });
-            for row in all(child, ".favoritegroup_stats") {
-                blocks(row, out, depth + 1);
-            }
         } else if is("workshop_showcase_item") {
-            if let Some(picture) = picture(child) {
-                let about = one(
-                    child,
-                    ".guide_showcase_item_description, .workshop_showcase_item_description",
-                )
-                .map(rich)
-                .unwrap_or_default();
-                out.push(Block::Entry { picture, about });
+            if let Some(item) = submission(child) {
+                out.push(Block::Entry(Box::new(item)));
             }
+        } else if is("myguide_showcase_item_ctn") {
+            if let Some(item) = submission(child) {
+                match out.last_mut() {
+                    Some(Block::Guides(list)) => list.push(item),
+                    _ => out.push(Block::Guides(vec![item])),
+                }
+            }
+        } else if is("replay") {
+            out.push(Block::Replay(Box::new(replay(child))));
         } else if is("showcase_salien") {
             let layers: Vec<String> = all(child, "img").into_iter().filter_map(src).collect();
             out.push(Block::Layers(layers));
@@ -579,9 +716,98 @@ fn blocks(el: ElementRef<'_>, out: &mut Vec<Block>, depth: u32) {
     }
 }
 
+fn stat(el: ElementRef<'_>) -> Stat {
+    (text_of(el, ".value"), text_of(el, ".label"), href(el))
+}
+
+fn submission(el: ElementRef<'_>) -> Option<Submission> {
+    let mut picture = picture(el)?;
+    let title = text_of(el, ".guide_showcase_title");
+    if !title.is_empty() {
+        picture.title = title;
+    }
+    let spans = |css: &str| one(el, css).map(rich).unwrap_or_default();
+    let app = src_of(
+        el,
+        ".workshop_showcase_app img, .workshop_showcase_mini_app img",
+    );
+    Some(Submission {
+        picture,
+        about: spans(".guide_showcase_item_description, .workshop_showcase_item_description"),
+        authors: spans(
+            ".guide_showcase_contributors, .workshop_showcase_creator_details, \
+             .guide_showcase_author",
+        ),
+        app: app.map(|src| Picture {
+            src,
+            title: text_of(el, ".workshop_showcase_app"),
+            url: href_of(el, ".workshop_showcase_app a"),
+            ..Default::default()
+        }),
+        rating: text_of(el, ".workshop_showcase_stars"),
+        stars: src_of(el, ".workshop_showcase_stars img").unwrap_or_default(),
+    })
+}
+
+fn replay(el: ElementRef<'_>) -> Replay {
+    let number = |css: &str| {
+        all(el, css).into_iter().map(|e| {
+            let label = text_of(e, ".games_played_title");
+            let label = if label.is_empty() { own_text(e) } else { label };
+            (text_of(e, ".big_stat, .mid_stat"), label)
+        })
+    };
+    // Each year has its own colours, in a style sheet beside it.
+    let page = el.ancestors().filter_map(ElementRef::wrap).last();
+    let class = el
+        .value()
+        .classes()
+        .find(|c| c.starts_with("replay_background_gradient"));
+    let colors = page
+        .zip(class)
+        .and_then(|(page, class)| {
+            let rule = format!(".{class} {{");
+            all(page, "style").into_iter().find_map(|s| {
+                let css: String = s.text().collect();
+                let css = css.split_whitespace().collect::<Vec<_>>().join(" ");
+                Some(css.split_once(&rule)?.1.split_once('}')?.0.to_owned())
+            })
+        })
+        .map(|rule| {
+            rule.split([' ', ',', '('])
+                .filter(|word| word.starts_with('#'))
+                .filter_map(crate::profile_theme::color)
+                .map(u32::to_be_bytes)
+                .collect()
+        })
+        .unwrap_or_default();
+    Replay {
+        url: el
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .find_map(|a| a.value().attr("href"))
+            .and_then(https),
+        colors,
+        numbers: number(".games_played_ctn")
+            .chain(number(".stat_ctn"))
+            .collect(),
+        games: all(el, ".most_played_app")
+            .into_iter()
+            .filter_map(|g| {
+                Some(Picture {
+                    src: src_of(g, "img")?,
+                    title: text_of(g, ".most_played_percent"),
+                    ..Default::default()
+                })
+            })
+            .collect(),
+    }
+}
+
 fn gallery(el: ElementRef<'_>) -> Block {
     let more = one(el, ".screenshot_count").map(|m| (text(m), href(m)));
     Block::Gallery {
+        single: one(el, ".screenshot_showcase_primary.single").is_some(),
         main: one(el, ".screenshot_showcase_primary").and_then(picture),
         small: all(el, "div.screenshot_showcase_smallscreenshot")
             .into_iter()
@@ -596,13 +822,16 @@ fn game_card(el: ElementRef<'_>) -> GameCard {
         .and_then(|b| b.value().attr("style"))
         .and_then(segment_fraction)
         .or_else(|| one(el, ".achievement_progress_bar_ctn .progress_bar").and_then(percent));
+    let rare = text_of(el, ".game_info_achievement_summary .num_rare");
     let label = text_of(el, ".game_info_achievement_summary");
+    let label = label.trim_end_matches(&rare).trim_end().to_owned();
     let fraction = segments.unwrap_or_else(|| ratio(&label));
     GameCard {
+        featured: has(el, "favoritegame_showcase_game"),
         name: text_of(el, ".game_name, .showcase_item_detail_title"),
         url: href_of(el, ".game_info_cap a, .favorite_game_cap a"),
         capsule: src_of(el, "img.game_capsule").unwrap_or_default(),
-        details: one(el, ".game_info_details")
+        details: one(el, ".game_info_details, .favorite_game_playtime")
             .map(|d| {
                 plain(&rich(d))
                     .lines()
@@ -619,6 +848,7 @@ fn game_card(el: ElementRef<'_>) -> GameCard {
             about: String::new(),
         }),
         achievements: (!label.is_empty()).then_some((label, fraction)),
+        rare,
         icons: all(el, ".game_info_achievement img")
             .into_iter()
             .filter_map(src)
@@ -1159,6 +1389,46 @@ mod tests {
       </div></body></html>"#;
 
     #[test]
+    fn reads_replays_and_guides() {
+        let html = Html::parse_fragment(
+            r##"<div><style>.replay_background_gradient_2026 {
+              background: linear-gradient(-23deg, #193B12 0%, #26561A 32%, #26561A 52%); }</style>
+            <div class="profile_customization"><a href="https://store.steampowered.com/yearinreview/1/2026">
+            <div class="replay replay_background_gradient_2026">
+              <div class="background_ctn"><img src="https://x.steamstatic.com/w.jpg"></div>
+              <div class="games_played_ctn"><div class="big_stat">129</div>
+                <div class="games_played_text"><div class="games_played_title">Games Played</div></div></div>
+              <div class="stat_ctn"><div class="mid_stat">2,726</div> Sessions </div>
+              <div class="most_played_app"><img src="https://x.steamstatic.com/a.jpg">
+                <div class="most_played_percent">19%</div></div>
+            </div></a>
+            <div class="myguide_showcase_item_ctn"><a href="https://steamcommunity.com/g/1">
+              <img src="https://x.steamstatic.com/g.jpg">
+              <div class="workshop_showcase_mini_app"><img src="https://x.steamstatic.com/i.jpg"></div>
+              <div class="guide_showcase_title">How to</div>
+              <div class="guide_showcase_author">By Me</div></a></div>
+            </div></div>"##,
+        );
+        let mut out = Vec::new();
+        let el = one(html.root_element(), ".profile_customization").unwrap();
+        blocks(el, &mut out, 0);
+        let Block::Replay(r) = &out[0] else {
+            panic!("{out:?}")
+        };
+        assert_eq!(r.colors[1], [0x26, 0x56, 0x1a, 0xff]);
+        assert_eq!(r.numbers[0], ("129".into(), "Games Played".into()));
+        assert_eq!(r.numbers[1], ("2,726".into(), "Sessions".into()));
+        assert_eq!(r.games.len(), 1);
+        assert!(r.url.as_deref().unwrap().ends_with("/2026"));
+        let Block::Guides(g) = &out[1] else {
+            panic!("{out:?}")
+        };
+        assert_eq!(g[0].picture.title, "How to");
+        assert_eq!(plain(&g[0].authors).trim(), "By Me");
+        assert!(g[0].app.is_some());
+    }
+
+    #[test]
     fn reads_a_profile() {
         let p = parse(PAGE).unwrap();
         assert_eq!(p.steam_id, SteamId::individual(22202));
@@ -1166,7 +1436,8 @@ mod tests {
         assert_eq!(p.location, "Ohio");
         assert_eq!(p.avatar, "https://i/avatar.jpg");
         assert_eq!(p.avatar_frame.as_deref(), Some("https://i/frame.png"));
-        assert_eq!(p.background.as_deref(), Some("https://i/bg.jpg"));
+        let bg = p.background.unwrap();
+        assert_eq!((bg.src.as_str(), bg.moving), ("https://i/bg.jpg", false));
         assert_eq!(p.level, Some(32));
         let badge = p.badge.unwrap();
         assert_eq!(
@@ -1190,6 +1461,51 @@ mod tests {
     }
 
     #[test]
+    fn a_moving_background_shows_its_poster() {
+        let html = PAGE.replace(
+            r#"has_profile_background" style="background-image: url( 'https://i/bg.jpg' );">"#,
+            r#"has_profile_background full_width_background" style=""><div class="profile_animated_background">
+               <video poster="https://i/first.jpg"><source src="https://i/film.webm"></video></div>"#,
+        );
+        assert_ne!(html, PAGE);
+        assert_eq!(
+            parse(&html).unwrap().background,
+            Some(Backdrop {
+                src: "https://i/first.jpg".into(),
+                full_width: true,
+                moving: true
+            })
+        );
+    }
+
+    #[test]
+    fn boxes_and_owners_are_kept() {
+        let html = r#"<div class="profile_header"></div>
+          <div class="profile_customization"><div class="profile_customization_header">Favorite Group</div><div class="profile_customization_block">
+            <div class="showcase_content_bg"><div class="favoritegroup_showcase_group"><img src="https://i/g.jpg">
+              <div class="favoritegroup_namerow"><a class="favoritegroup_name">Pals</a> - Public Group</div>
+              <div class="favoritegroup_stats"><div class="showcase_stat"><div class="value">9</div><div class="label">Members</div></div></div></div></div></div></div>
+          <div class="profile_customization myart"><div class="profile_customization_header">Artwork</div><div class="profile_customization_block">
+            <div class="screenshot_showcase"><div class="screenshot_showcase_primary single"><img src="https://i/a.jpg"></div></div></div></div>
+          <div class="profile_customization"><div class="profile_customization_header">Workshop</div>
+            <div class="myworkshop_showcase_header"><img src="https://i/me.jpg"><a class="myworkshop_playerName">Mine</a></div>
+            <div class="profile_customization_block"><div class="workshop_showcase_multiitem"><img src="https://i/tall.gif"></div></div></div>"#;
+        let s = parse(html).unwrap().showcases;
+        let Block::Boxed(inner) = &s[0].blocks[0] else {
+            panic!("{:?}", s[0])
+        };
+        assert!(matches!(&inner[0], Block::Group { name, kind, stats, .. }
+            if name == "Pals" && kind == "Public Group" && stats[0].0 == "9"));
+        assert_eq!(s[1].title, "");
+        assert!(matches!(
+            &s[1].blocks[0],
+            Block::Gallery { single: true, .. }
+        ));
+        assert!(matches!(&s[2].blocks[0], Block::Owner { name, .. } if name == "Mine"));
+        assert!(matches!(&s[2].blocks[1], Block::Grid(GridKind::Square, _)));
+    }
+
+    #[test]
     fn reads_showcases() {
         let s = parse(PAGE).unwrap().showcases;
         assert_eq!(s.len(), 4);
@@ -1197,6 +1513,7 @@ mod tests {
             main: Some(m),
             small,
             more,
+            ..
         } = &s[0].blocks[0]
         else {
             panic!("{:?}", s[0])
@@ -1215,8 +1532,11 @@ mod tests {
         assert!(matches!(&s[2].blocks[0], Block::Text(t) if plain(t) == "Plain words"));
         assert_eq!(s[3].title, "Recent Activity");
         assert_eq!(s[3].note, "18 hours past 2 weeks");
-        let Block::Game(g) = &s[3].blocks[0] else {
+        let Block::Boxed(inner) = &s[3].blocks[0] else {
             panic!("{:?}", s[3])
+        };
+        let Block::Game(g) = &inner[0] else {
+            panic!("{inner:?}")
         };
         assert_eq!(g.details, ["26 hrs on record", "Currently In-Game"]);
         assert!((g.achievements.as_ref().unwrap().1 - 0.25).abs() < 1e-6);

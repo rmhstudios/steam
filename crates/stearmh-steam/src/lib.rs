@@ -23,6 +23,7 @@ pub mod html;
 pub mod net;
 pub mod packet;
 pub mod profile;
+pub mod profile_theme;
 pub mod steamid;
 pub mod store;
 mod transport;

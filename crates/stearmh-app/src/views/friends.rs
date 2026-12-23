@@ -153,13 +153,7 @@ pub fn panel(app: &mut StearmhApp, ui: &mut egui::Ui) {
                         let url = p
                             .map(Persona::avatar_url)
                             .unwrap_or_else(|| stearmh_steam::client::avatar_url(None));
-                        super::library::paint_art(
-                            ui,
-                            &[url],
-                            avatar,
-                            2,
-                            super::library::Fit::Cover,
-                        );
+                        crate::art::paint_art(ui, &[url], avatar, 2, crate::art::Fit::Cover);
                         // Steam marks status with a strip beside the avatar.
                         ui.painter().rect_filled(
                             egui::Rect::from_min_size(

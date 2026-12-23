@@ -61,7 +61,7 @@ is not started.
 | Group chats and chat rooms | Planned | |
 | Voice chat | Planned | |
 | Community home (feed by type, popular hubs, hub and people search) | Done | Native |
-| Profiles: header, showcases, comments, friends, groups, badges, games, screenshots, artwork, videos, Workshop items, guides, reviews, inventory | Done | Native |
+| Profiles: header, showcases, comments, friends, groups, badges, games, screenshots, artwork, videos, Workshop items, guides, reviews, inventory | Done | Native, with the owner's theme and background; moving backgrounds show their first picture |
 | Game hubs, single screenshots and guides, discussions, Workshop, trading, market | Done | Embedded Steam Community |
 | Activity feed, profile editing | Done | Embedded Steam Community |
 | Notifications centre | Planned | |

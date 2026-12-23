@@ -85,7 +85,7 @@ pub fn own_text(el: ElementRef<'_>) -> String {
 }
 
 /// An `https` address from an attribute.
-fn https(url: &str) -> Option<String> {
+pub fn https(url: &str) -> Option<String> {
     let url = url.trim();
     if let Some(rest) = url.strip_prefix("http://") {
         return Some(format!("https://{rest}"));

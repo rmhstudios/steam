@@ -1099,11 +1099,20 @@ async fn load_profile(
 async fn load_game(s: &S, app_id: u32) {
     let part = |p| s.emit(Update::Game(app_id, p));
     let branding = async {
-        if let Some(app) = app_info(s, &[app_id]).await.remove(&app_id) {
-            part(GamePart::Branding(
-                Box::new(Branding::from_appinfo(app_id, &app)),
-                game::dlc_ids(&app),
-            ));
+        let read = |app: &KeyValues| (Branding::from_appinfo(app_id, app), game::dlc_ids(app));
+        // What is on disk comes first, so the page looks right at once.
+        let kept = kept_app_info(s, app_id).await.as_ref().map(read);
+        if let Some((branding, dlc)) = kept.clone() {
+            part(GamePart::Branding(Box::new(branding), dlc));
+        }
+        let now = app_info(s, &[app_id]).await.get(&app_id).map(read);
+        match now {
+            Some(now) if kept.as_ref() != Some(&now) => {
+                part(GamePart::Branding(Box::new(now.0), now.1));
+            }
+            // Nothing is known about it; the page need not wait.
+            None if kept.is_none() => part(GamePart::Branding(Box::default(), Vec::new())),
+            _ => {}
         }
     };
     let news = async {
@@ -1175,18 +1184,23 @@ async fn app_info(s: &S, ids: &[u32]) -> HashMap<u32, KeyValues> {
         if out.contains_key(&id) {
             continue;
         }
-        if let Some(kv) = s.appinfo.lock().expect("appinfo lock").get(&id).cloned() {
+        if let Some(kv) = kept_app_info(s, id).await {
             out.insert(id, kv);
-            continue;
-        }
-        if let Ok(text) = tokio::fs::read_to_string(appinfo_cache_path(s, id)).await
-            && let Ok(kv) = stearmh_vdf::parse_text(&text)
-            && let Some(app) = kv.obj("appinfo")
-        {
-            out.insert(id, app.clone());
         }
     }
     out
+}
+
+/// PICS info from this session or an earlier one.
+async fn kept_app_info(s: &S, id: u32) -> Option<KeyValues> {
+    if let Some(kv) = s.appinfo.lock().expect("appinfo lock").get(&id).cloned() {
+        return Some(kv);
+    }
+    let text = tokio::fs::read_to_string(appinfo_cache_path(s, id))
+        .await
+        .ok()?;
+    let kv = stearmh_vdf::parse_text(&text).ok()?;
+    kv.obj("appinfo").cloned()
 }
 
 async fn check_updates(s: &S) {
@@ -1355,24 +1369,27 @@ async fn launch(s: &S, app_id: u32) -> Result<(), String> {
         .map(content::launch_options)
         .unwrap_or_default();
     let os = TargetOs::current().steam_name();
-    let option = options
+    let mut fitting: Vec<_> = options
         .iter()
         .filter(|o| {
             o.os.as_deref()
                 .is_none_or(|l| l.split(',').any(|x| x.trim() == os))
         })
-        .min_by_key(|o| {
-            if o.kind == "default" || o.kind == "none" {
-                0
-            } else {
-                1
-            }
-        })
-        .ok_or("No launch option is available for this platform.")?
-        .clone();
-    if !cfg!(windows) && option.executable.to_ascii_lowercase().ends_with(".exe") {
-        return Err("This game only runs on Windows. Compatibility-layer (Proton/Wine) launching is on the roadmap.".into());
+        .collect();
+    if fitting.is_empty() {
+        return Err("No launch option is available for this platform.".into());
     }
+    if !cfg!(windows) {
+        fitting.retain(|o| !o.executable.to_ascii_lowercase().ends_with(".exe"));
+        if fitting.is_empty() {
+            return Err("This game only runs on Windows. Compatibility-layer (Proton/Wine) launching is on the roadmap.".into());
+        }
+    }
+    fitting.sort_by_key(|o| {
+        let usual = matches!(o.kind.as_str(), "default" | "none" | "");
+        // An entry for this system beats one that names none.
+        (!usual, o.os.is_none())
+    });
     let user_args = s
         .settings
         .lock()
@@ -1381,15 +1398,24 @@ async fn launch(s: &S, app_id: u32) -> Result<(), String> {
         .get(&app_id)
         .cloned()
         .unwrap_or_default();
-    let spec = stearmh_library::launch_spec(
-        &app.path(),
-        &option.executable,
-        &option.arguments,
-        &option.working_dir,
-        &user_args,
-    )
-    .map_err(|e| e.to_string())?;
-    let mut child = stearmh_library::launch(&spec, app_id).map_err(|e| e.to_string())?;
+    let spec = |o: &content::LaunchOption| {
+        stearmh_library::launch_spec(
+            &app.path(),
+            &o.executable,
+            &o.arguments,
+            &o.working_dir,
+            &user_args,
+        )
+    };
+    // Entries for test versions or other processors name files that are not
+    // here, so take the first one that is. If none is, say why for the first.
+    let option = fitting
+        .iter()
+        .find(|o| spec(o).is_ok_and(|s| stearmh_library::resolve_program(&s.program).is_ok()))
+        .unwrap_or(&fitting[0]);
+    let mut child = spec(option)
+        .and_then(|s| stearmh_library::launch(&s, app_id))
+        .map_err(|e| e.to_string())?;
 
     if let Ok(c) = s.logged_in_client() {
         let _ = c.set_games_played(&[app_id]);
