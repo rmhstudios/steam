@@ -137,6 +137,20 @@ impl CancelToken {
     }
 }
 
+/// Whether a Mac needs the Windows build of a game: there is no Mac version,
+/// or only a 32-bit one, which macOS has not run since 2019.
+pub fn mac_needs_windows_build(app: &KeyValues) -> bool {
+    let lists = |key: &str, what: &str| {
+        app.str(key)
+            .is_some_and(|l| l.split(',').any(|o| o.trim().eq_ignore_ascii_case(what)))
+    };
+    let runs_on_mac = lists("common/oslist", "macos")
+        && (app.str("common/osarch") == Some("64")
+            || lists("common/osextended", "macos64")
+            || lists("common/osextended", "macosapplesilicon"));
+    lists("common/oslist", "windows") && !runs_on_mac
+}
+
 /// Parses launch options from an app's PICS info.
 pub fn launch_options(app: &KeyValues) -> Vec<LaunchOption> {
     let Some(launch) = app.obj("config/launch") else {
@@ -650,6 +664,27 @@ mod tests {
     }
 }
 "#;
+
+    #[test]
+    fn mac_picks_the_build_that_runs() {
+        let needs = |common: &str| {
+            let kv =
+                stearmh_vdf::parse_text(&format!(r#""a" {{ "common" {{ {common} }} }}"#)).unwrap();
+            mac_needs_windows_build(kv.obj("a").unwrap())
+        };
+        assert!(needs(r#""oslist" "windows""#));
+        assert!(needs(r#""oslist" "windows,linux""#));
+        // A Mac version from before 64-bit was required.
+        assert!(needs(r#""oslist" "windows,macos""#));
+        assert!(!needs(r#""oslist" "windows,macos" "osarch" "64""#));
+        assert!(!needs(r#""oslist" "windows,macos" "osextended" "macos64""#));
+        assert!(!needs(
+            r#""oslist" "windows,macos" "osextended" "macosapplesilicon""#
+        ));
+        // Nothing to fall back to, or nothing known.
+        assert!(!needs(r#""oslist" "macos""#));
+        assert!(!needs(""));
+    }
 
     #[test]
     fn plans_by_os() {

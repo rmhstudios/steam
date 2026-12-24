@@ -33,6 +33,24 @@ games that STEArMh downloads, and STEArMh recognises the official client's.
   collections. Games install into Steam's own library when there is one, or
   where Steam would put it. The library also includes Properties (launch options, verify files, browse
   local files, uninstall) and other Steam library folders it finds.
+- **Steamworks games.** Achievements, multiplayer and Steam DRM need a Steam
+  client running on the same machine. If you have such a game installed,
+  STEArMh starts the official client out of sight when it opens (no windows,
+  only Steam's tray icon) and closes it again when you quit, unless a game is
+  still running. The client has a sign-in of its own, so the first time you
+  play, its window opens once. Tick "Remember me" and use the account that
+  owns the games; the window then closes and stays hidden. On Linux, use the
+  native package: Flatpak and Snap copies cannot serve games outside their
+  sandbox.
+- **Windows games on a Mac.** On Apple silicon, a game without a Mac version
+  (or with only a 32-bit one, which macOS no longer runs) installs its Windows
+  version and plays through [Arak](https://github.com/rmhstudios/arak): Wine
+  with DXMT, D3DMetal or DXVK, chosen per game. Press Install and Play as
+  usual. The first time, STEArMh downloads Arak, Rosetta 2 and the engine
+  (about 450 MB), and the Windows Steam client asks you to sign in once. An
+  installed Arak app is used if you have one, along with its games. Games
+  whose anti-cheat refuses to run on a Mac are turned down before the
+  download. Needs macOS 14 or later.
 - **Downloads.** Parallel chunk downloads from SteamPipe. Every chunk is
   AES-decrypted, LZMA/Zstd-decompressed and SHA-1-verified. Downloads resume
   and support verify and update.
@@ -160,7 +178,7 @@ The binary is `target/release/stearmh`.
 | `stearmh-proto` | Protobuf messages generated from SteamDatabase/Protobufs |
 | `stearmh-vdf` | Text and binary KeyValues (VDF) parser and writer |
 | `stearmh-steam` | Steam protocol: CM connection, authentication, PICS, friends, store API, SteamPipe downloads |
-| `stearmh-library` | Steam-compatible library folders, app manifests, settings, launching |
+| `stearmh-library` | Steam-compatible library folders, app manifests, settings, launching, running the official client and Arak |
 | `stearmh-app` | The desktop app (egui / eframe) |
 
 The `stearmh-steam` crate has runnable examples:

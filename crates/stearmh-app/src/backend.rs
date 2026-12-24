@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
-use stearmh_library::{Dirs, InstalledApp, LibraryFolder, Settings};
+use stearmh_library::{Dirs, InstalledApp, LibraryFolder, Settings, arak};
 use stearmh_steam::apps::OwnedGame;
 use stearmh_steam::auth::{AuthSession, Confirmation, Tokens};
 use stearmh_steam::community::{Community, Feed, Found, Hub, Section};
@@ -26,7 +26,7 @@ use stearmh_vdf::KeyValues;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use crate::credentials;
+use crate::{credentials, windows_games};
 
 /// The message of a download that stopped because the user paused it.
 pub const PAUSED: &str = "Paused";
@@ -55,6 +55,8 @@ pub enum Command {
     StoreSearch(String),
     LoadAppDetails(u32),
     RefreshLibrary,
+    /// Get the official client ready in the background for installed games.
+    WarmUpSteam,
     LoadOwnedGames,
     Install {
         app_id: u32,
@@ -63,6 +65,8 @@ pub enum Command {
     CancelDownload(u32),
     Uninstall(u32),
     Launch(u32),
+    /// The user accepted Apple's licence for D3DMetal, which this game needs.
+    AcceptAppleLicence(u32),
     RequestFreeLicense(u32),
     SetPersonaState(EPersonaState),
     SendChat {
@@ -192,6 +196,16 @@ pub enum Update {
         app_id: u32,
         running: bool,
     },
+    /// What is being done to get a game ready, until it is.
+    GameStatus {
+        app_id: u32,
+        text: Option<String>,
+    },
+    /// A Windows game needs the user to accept Apple's licence for D3DMetal.
+    AppleLicence {
+        app_id: u32,
+        text: String,
+    },
 }
 
 /// Something a profile page needs.
@@ -264,11 +278,11 @@ impl BackendHandle {
     }
 }
 
-struct Shared {
+pub struct Shared {
     ui_tx: std::sync::mpsc::Sender<Update>,
     egui: egui::Context,
     runtime: tokio::runtime::Handle,
-    dirs: Dirs,
+    pub dirs: Dirs,
     settings: Mutex<Settings>,
     client: Mutex<Option<SteamClient>>,
     auth: tokio::sync::Mutex<Option<(AuthSession, bool)>>,
@@ -283,10 +297,10 @@ struct Shared {
     friends: Mutex<HashSet<SteamId>>,
 }
 
-type S = Arc<Shared>;
+pub type S = Arc<Shared>;
 
 impl Shared {
-    fn emit(&self, u: Update) {
+    pub fn emit(&self, u: Update) {
         let _ = self.ui_tx.send(u);
         self.egui.request_repaint();
     }
@@ -320,7 +334,13 @@ impl Shared {
             .expect("settings lock")
             .extra_libraries
             .clone();
-        stearmh_library::discover_libraries(&self.dirs, &extra)
+        let mut libraries = stearmh_library::discover_libraries(&self.dirs, &extra);
+        if arak::supported()
+            && let Some(home) = arak::home()
+        {
+            libraries.extend(arak::libraries(&home));
+        }
+        libraries
     }
 }
 
@@ -460,6 +480,7 @@ async fn handle(s: S, cmd: Command) {
             s.emit(Update::AppDetails(app_id, r));
         }
         Command::RefreshLibrary => refresh_installed(&s).await,
+        Command::WarmUpSteam => warm_up_steam(&s).await,
         Command::LoadOwnedGames => load_owned_games(&s).await,
         Command::Install { app_id, library } => install(&s, app_id, library).await,
         Command::CancelDownload(app_id) => {
@@ -469,7 +490,12 @@ async fn handle(s: S, cmd: Command) {
         }
         Command::Uninstall(app_id) => uninstall(&s, app_id).await,
         Command::Launch(app_id) => {
-            if let Err(e) = launch(&s, app_id).await {
+            if let Err(e) = launch(&s, app_id, false).await {
+                s.emit(Update::Error(e));
+            }
+        }
+        Command::AcceptAppleLicence(app_id) => {
+            if let Err(e) = launch(&s, app_id, true).await {
                 s.emit(Update::Error(e));
             }
         }
@@ -1250,18 +1276,36 @@ async fn install(s: &S, app_id: u32, library: Option<PathBuf>) {
         let app = info
             .get(&app_id)
             .ok_or_else(|| "Steam returned no information for this app.".to_owned())?;
-        let plan = content::plan_from_appinfo(app_id, app, TargetOs::current(), "public")
-            .map_err(|e| e.to_string())?;
+        let existing = stearmh_library::scan(&s.libraries()).remove(&app_id);
+        // Where the Windows build goes, if that is the one to install.
+        let bottle = match &existing {
+            Some(a) if is_in_bottle(a) => Some(a.library.clone()),
+            None if arak::supported() && content::mac_needs_windows_build(app) => {
+                arak::home().map(|h| arak::install_library(&h))
+            }
+            _ => None,
+        };
+        let os = match bottle {
+            Some(_) => TargetOs::Windows,
+            None => TargetOs::current(),
+        };
+        let plan =
+            content::plan_from_appinfo(app_id, app, os, "public").map_err(|e| e.to_string())?;
         s.emit(Update::DownloadStarted {
             app_id,
             name: plan.name.clone(),
         });
 
+        let arak = match (&bottle, &existing) {
+            (Some(_), None) => Some(windows_games::set_up(s, app_id, &token).await?),
+            _ => None,
+        };
+
         // Prefer the library that already holds the game, then the requested/default one.
-        let existing = stearmh_library::scan(&s.libraries()).remove(&app_id);
         let lib = existing
             .as_ref()
             .map(|a| a.library.clone())
+            .or(bottle)
             .or_else(|| library.map(LibraryFolder::new))
             .unwrap_or_else(|| s.dirs.default_library());
         let mut record = existing.unwrap_or_else(|| InstalledApp {
@@ -1282,6 +1326,16 @@ async fn install(s: &S, app_id: u32, library: Option<PathBuf>) {
             | stearmh_library::state::UPDATE_REQUIRED
             | stearmh_library::state::UPDATE_RUNNING;
         stearmh_library::write_manifest(&record).map_err(|e| e.to_string())?;
+        // Arak judges games it can see, and nothing is downloaded yet.
+        if let Some(arak) = arak
+            && windows_games::is_blocked(&arak, app_id).await
+        {
+            let _ = std::fs::remove_file(record.library.manifest_path(app_id));
+            return Err(
+                "its anti-cheat only allows Windows PCs, so it cannot run on a Mac.".into(),
+            );
+        }
+        s.emit(Update::GameStatus { app_id, text: None });
         refresh_installed(s).await;
 
         let (tx, mut rx) = tokio::sync::watch::channel(Progress::default());
@@ -1354,7 +1408,12 @@ async fn uninstall(s: &S, app_id: u32) {
     refresh_installed(s).await;
 }
 
-async fn launch(s: &S, app_id: u32) -> Result<(), String> {
+/// Whether an installed game is a Windows build that runs through Arak.
+fn is_in_bottle(app: &InstalledApp) -> bool {
+    arak::supported() && arak::home().is_some_and(|h| arak::holds(&h, &app.library))
+}
+
+async fn launch(s: &S, app_id: u32, accept_licence: bool) -> Result<(), String> {
     let s2 = s.clone();
     let installed = tokio::task::spawn_blocking(move || stearmh_library::scan(&s2.libraries()))
         .await
@@ -1363,6 +1422,11 @@ async fn launch(s: &S, app_id: u32) -> Result<(), String> {
         .get(&app_id)
         .ok_or("This game is not installed.")?
         .clone();
+    if is_in_bottle(&app) {
+        let result = windows_games::play(s, &app, accept_licence).await;
+        load_owned_games(s).await;
+        return result;
+    }
     let info = app_info(s, &[app_id]).await;
     let options = info
         .get(&app_id)
@@ -1382,7 +1446,7 @@ async fn launch(s: &S, app_id: u32) -> Result<(), String> {
     if !cfg!(windows) {
         fitting.retain(|o| !o.executable.to_ascii_lowercase().ends_with(".exe"));
         if fitting.is_empty() {
-            return Err("This game only runs on Windows. Compatibility-layer (Proton/Wine) launching is on the roadmap.".into());
+            return Err("This game only runs on Windows.".into());
         }
     }
     fitting.sort_by_key(|o| {
@@ -1413,37 +1477,47 @@ async fn launch(s: &S, app_id: u32) -> Result<(), String> {
         .iter()
         .find(|o| spec(o).is_ok_and(|s| stearmh_library::resolve_program(&s.program).is_ok()))
         .unwrap_or(&fitting[0]);
-    let mut child = spec(option)
-        .and_then(|s| stearmh_library::launch(&s, app_id))
-        .map_err(|e| e.to_string())?;
+    let spec = spec(option).map_err(|e| e.to_string())?;
+    // Report a missing program before spending time on starting Steam.
+    let program = stearmh_library::resolve_program(&spec.program).map_err(|e| e.to_string())?;
 
-    if let Ok(c) = s.logged_in_client() {
-        let _ = c.set_games_played(&[app_id]);
-    }
     s.emit(Update::GameRunning {
         app_id,
         running: true,
     });
+    let steam = prepare_steam(s, app.path(), program).await;
+    let mut child = match stearmh_library::launch(&spec, app_id) {
+        Ok(child) => child,
+        Err(e) => {
+            s.emit(Update::GameRunning {
+                app_id,
+                running: false,
+            });
+            return Err(e.to_string());
+        }
+    };
+
+    // The official client reports the game itself. Reporting it from this
+    // session too would look like the account playing in two places, which
+    // Steam does not allow.
+    let report_playing = matches!(steam, SteamService::NotNeeded | SteamService::Missing);
+    if report_playing && let Ok(c) = s.logged_in_client() {
+        let _ = c.set_games_played(&[app_id]);
+    }
     let s2 = s.clone();
     let runtime = s.runtime.clone();
     let started = std::time::Instant::now();
     std::thread::spawn(move || {
         let status = child.wait();
-        // A Steamworks game that cannot reach a Steam client usually quits
-        // straight away, often with an error code. Say why instead of failing
-        // silently.
+        // A game that cannot use Steam usually quits straight away, often
+        // with an error code. Say why instead of failing silently.
         let quick_failure = started.elapsed() < std::time::Duration::from_secs(10)
             && status.as_ref().is_ok_and(|st| !st.success());
         if quick_failure {
-            s2.emit(Update::Error(
-                "The game closed right after starting. Games that use Steamworks features \
-                 (achievements, multiplayer, DRM) need a Steam client service, which \
-                 STEArMh does not provide yet. See docs/PARITY.md."
-                    .into(),
-            ));
+            s2.emit(Update::Error(steam.quick_failure_message().into()));
         }
         runtime.spawn(async move {
-            if let Ok(c) = s2.logged_in_client() {
+            if report_playing && let Ok(c) = s2.logged_in_client() {
                 let _ = c.set_games_played(&[]);
             }
             s2.emit(Update::GameRunning {
@@ -1454,4 +1528,94 @@ async fn launch(s: &S, app_id: u32) -> Result<(), String> {
         });
     });
     Ok(())
+}
+
+/// What a game about to start can expect from the official Steam client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SteamService {
+    /// The game does not use Steamworks.
+    NotNeeded,
+    Ready,
+    NotSignedIn,
+    /// The client is not installed or could not be started.
+    Missing,
+}
+
+impl SteamService {
+    fn quick_failure_message(self) -> &'static str {
+        match self {
+            Self::NotNeeded => "The game closed right after starting.",
+            Self::Ready => {
+                "The game closed right after starting. Check that the Steam client is \
+                 signed in to the account that owns this game."
+            }
+            Self::NotSignedIn => {
+                "This game needs you to be signed in to the Steam client. Press Play again \
+                 and sign in with \u{201c}Remember me\u{201d} ticked."
+            }
+            Self::Missing => {
+                "This game needs the official Steam client, which STEArMh runs in the \
+                 background. Install it, then press Play again."
+            }
+        }
+    }
+}
+
+/// Starts the official client ahead of time if an installed game will need it,
+/// so that Play does not have to wait for it.
+async fn warm_up_steam(s: &S) {
+    use stearmh_library::steam_client::{SteamClient, ships_steamworks};
+
+    let s = s.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let Some(client) = SteamClient::find().filter(|c| !c.is_running()) else {
+            return;
+        };
+        let needed = stearmh_library::scan(&s.libraries())
+            .values()
+            .any(|a| a.is_fully_installed() && !is_in_bottle(a) && ships_steamworks(&a.path()));
+        if needed && let Err(e) = client.ensure_ready() {
+            tracing::warn!("could not start Steam: {e}");
+        }
+    })
+    .await;
+}
+
+/// Gets the official client running in the background if the game needs it.
+///
+/// Problems are not fatal: many games treat Steam as optional.
+async fn prepare_steam(s: &S, install_path: PathBuf, program: PathBuf) -> SteamService {
+    use stearmh_library::steam_client::{Readiness, SteamClient, needs_steam_client};
+
+    let s = s.clone();
+    tokio::task::spawn_blocking(move || {
+        if !needs_steam_client(&install_path, &program) {
+            return SteamService::NotNeeded;
+        }
+        let Some(client) = SteamClient::find() else {
+            return SteamService::Missing;
+        };
+        if client.needs_sign_in() {
+            s.emit(Update::Toast(
+                "Sign in to Steam in the window that opens, with \u{201c}Remember me\u{201d} \
+                 ticked. Your games need it once; after that it stays hidden."
+                    .into(),
+            ));
+            match client.sign_in() {
+                Ok(true) => {}
+                Ok(false) => return SteamService::NotSignedIn,
+                Err(e) => tracing::warn!("could not open Steam: {e}"),
+            }
+        }
+        match client.ensure_ready() {
+            Ok(Readiness::Ready) => SteamService::Ready,
+            Ok(Readiness::NotSignedIn) => SteamService::NotSignedIn,
+            Err(e) => {
+                tracing::warn!("could not start Steam: {e}");
+                SteamService::Missing
+            }
+        }
+    })
+    .await
+    .unwrap_or(SteamService::Missing)
 }
