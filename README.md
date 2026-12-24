@@ -31,6 +31,13 @@ games that STEArMh downloads, and STEArMh recognises the official client's.
   and not-installed views, and a game page with Play, Install, Update and
   Resume. It also includes Properties (launch options, verify files, browse
   local files, uninstall) and other Steam library folders it finds.
+- **Steamworks games.** Achievements, multiplayer and Steam DRM need a Steam
+  client running on the same machine. When you press Play on such a game,
+  STEArMh starts the installed official client in the background (tray icon
+  only), waits for it to sign in, then starts the game. Install it and sign in
+  once with "Remember me", using the account that owns the game. On Linux, use
+  the native package: Flatpak and Snap copies cannot serve games outside their
+  sandbox.
 - **Downloads.** Parallel chunk downloads from SteamPipe. Every chunk is
   AES-decrypted, LZMA/Zstd-decompressed and SHA-1-verified. Downloads resume
   and support verify and update.

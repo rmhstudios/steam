@@ -1048,35 +1048,43 @@ async fn launch(s: &S, app_id: u32) -> Result<(), String> {
         &user_args,
     )
     .map_err(|e| e.to_string())?;
-    let mut child = stearmh_library::launch(&spec, app_id).map_err(|e| e.to_string())?;
-
-    if let Ok(c) = s.logged_in_client() {
-        let _ = c.set_games_played(&[app_id]);
-    }
     s.emit(Update::GameRunning {
         app_id,
         running: true,
     });
+    let steam = prepare_steam(s, app.path(), spec.program.clone()).await;
+    let mut child = match stearmh_library::launch(&spec, app_id) {
+        Ok(child) => child,
+        Err(e) => {
+            s.emit(Update::GameRunning {
+                app_id,
+                running: false,
+            });
+            return Err(e.to_string());
+        }
+    };
+
+    // The official client reports the game itself. Reporting it from this
+    // session too would look like the account playing in two places, which
+    // Steam does not allow.
+    let report_playing = matches!(steam, SteamService::NotNeeded | SteamService::Missing);
+    if report_playing && let Ok(c) = s.logged_in_client() {
+        let _ = c.set_games_played(&[app_id]);
+    }
     let s2 = s.clone();
     let runtime = s.runtime.clone();
     let started = std::time::Instant::now();
     std::thread::spawn(move || {
         let status = child.wait();
-        // A Steamworks game that cannot reach a Steam client usually quits
-        // straight away, often with an error code. Say why instead of failing
-        // silently.
+        // A game that cannot use Steam usually quits straight away, often
+        // with an error code. Say why instead of failing silently.
         let quick_failure = started.elapsed() < std::time::Duration::from_secs(10)
             && status.as_ref().is_ok_and(|st| !st.success());
         if quick_failure {
-            s2.emit(Update::Error(
-                "The game closed right after starting. Games that use Steamworks features \
-                 (achievements, multiplayer, DRM) need a Steam client service, which \
-                 STEArMh does not provide yet. See docs/PARITY.md."
-                    .into(),
-            ));
+            s2.emit(Update::Error(steam.quick_failure_message().into()));
         }
         runtime.spawn(async move {
-            if let Ok(c) = s2.logged_in_client() {
+            if report_playing && let Ok(c) = s2.logged_in_client() {
                 let _ = c.set_games_played(&[]);
             }
             s2.emit(Update::GameRunning {
@@ -1087,4 +1095,67 @@ async fn launch(s: &S, app_id: u32) -> Result<(), String> {
         });
     });
     Ok(())
+}
+
+/// What a game about to start can expect from the official Steam client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SteamService {
+    /// The game does not use Steamworks.
+    NotNeeded,
+    Ready,
+    NotSignedIn,
+    /// The client is not installed or could not be started.
+    Missing,
+}
+
+impl SteamService {
+    fn quick_failure_message(self) -> &'static str {
+        match self {
+            Self::NotNeeded => "The game closed right after starting.",
+            Self::Ready => {
+                "The game closed right after starting. Check that the Steam client is \
+                 signed in to the account that owns this game."
+            }
+            Self::NotSignedIn => {
+                "The game closed because the Steam client is not signed in. Sign in to it \
+                 once with \u{201c}Remember me\u{201d} ticked, then press Play again."
+            }
+            Self::Missing => {
+                "This game needs the official Steam client, which STEArMh runs in the \
+                 background. Install it, sign in once, then press Play again."
+            }
+        }
+    }
+}
+
+/// Gets the official client running in the background if the game needs it.
+///
+/// Problems are not fatal: many games treat Steam as optional.
+async fn prepare_steam(s: &S, install_path: PathBuf, program: PathBuf) -> SteamService {
+    use stearmh_library::steam_client::{Readiness, SteamClient, needs_steam_client};
+
+    let s = s.clone();
+    tokio::task::spawn_blocking(move || {
+        if !needs_steam_client(&install_path, &program) {
+            return SteamService::NotNeeded;
+        }
+        let Some(client) = SteamClient::find() else {
+            return SteamService::Missing;
+        };
+        if !client.is_running() {
+            s.emit(Update::Toast(
+                "Starting Steam in the background\u{2026}".into(),
+            ));
+        }
+        match client.ensure_ready() {
+            Ok(Readiness::Ready) => SteamService::Ready,
+            Ok(Readiness::NotSignedIn) => SteamService::NotSignedIn,
+            Err(e) => {
+                tracing::warn!("could not start Steam: {e}");
+                SteamService::Missing
+            }
+        }
+    })
+    .await
+    .unwrap_or(SteamService::Missing)
 }

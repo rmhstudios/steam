@@ -171,7 +171,8 @@ fn sidebar(app: &mut StearmhApp, ui: &mut egui::Ui, all: &[Entry]) {
                 if resp.clicked() {
                     clicked = Some(e.app_id);
                 }
-                if resp.double_clicked() && e.installed {
+                if resp.double_clicked() && e.installed && !app.library.running.contains(&e.app_id)
+                {
                     app.send(Command::Launch(e.app_id));
                 }
             }

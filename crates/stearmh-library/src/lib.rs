@@ -11,6 +11,8 @@ use std::process::{Child, Command};
 use serde::{Deserialize, Serialize};
 use stearmh_vdf::{KeyValues, Value};
 
+pub mod steam_client;
+
 /// Errors from library operations.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

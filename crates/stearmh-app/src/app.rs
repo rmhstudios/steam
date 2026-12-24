@@ -894,7 +894,9 @@ impl StearmhApp {
             }
             "run" | "rungameid" | "launch" => {
                 if let Some(app_id) = id() {
-                    if self.library.installed.contains_key(&app_id) {
+                    if self.library.installed.contains_key(&app_id)
+                        && !self.library.running.contains(&app_id)
+                    {
                         self.send(Command::Launch(app_id));
                     } else {
                         self.open_library_game(app_id);

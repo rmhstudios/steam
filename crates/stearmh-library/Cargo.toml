@@ -18,5 +18,8 @@ thiserror = "2.0.21"
 tracing = "0.1.45"
 stearmh-vdf = { version = "0.1.0", path = "../stearmh-vdf" }
 
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+
 [dev-dependencies]
 tempfile = "3.27.0"
