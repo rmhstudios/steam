@@ -349,6 +349,49 @@ mod tests {
         assert!(!lists_as_blocked("", 1));
     }
 
+    /// Checks against Arak itself. `ARAK_HOME` must be an empty folder:
+    /// `ARAK_HOME=/tmp/a ARAK_BIN=…/arak cargo test -p stearmh-library real_arak -- --ignored`
+    #[test]
+    #[ignore = "needs ARAK_BIN and ARAK_HOME"]
+    fn real_arak_sees_our_games() {
+        let home = PathBuf::from(std::env::var_os("ARAK_HOME").unwrap());
+        assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
+        let arak = Arak {
+            program: std::env::var_os("ARAK_BIN").unwrap().into(),
+            managed: false,
+        };
+        let library = install_library(&home);
+        for (app_id, name) in [(620, "Portal 2"), (359_550, "Rainbow Six Siege")] {
+            // As it is when Arak is asked, before the download.
+            let record = crate::InstalledApp {
+                app_id,
+                name: name.into(),
+                install_dir: name.into(),
+                library: library.clone(),
+                size_on_disk: 0,
+                build_id: 0,
+                state_flags: crate::state::UPDATE_REQUIRED | crate::state::UPDATE_RUNNING,
+                last_updated: 0,
+                installed_depots: std::collections::BTreeMap::new(),
+            };
+            crate::write_manifest(&record).unwrap();
+        }
+        std::fs::write(home.join("bottles/Main/bottle.json"), "{}").unwrap();
+        let json = arak.output(&["library", "--json"]).unwrap();
+        assert!(json.contains("steam:620"), "{json}");
+        assert!(!arak.is_blocked(620));
+        assert!(arak.is_blocked(359_550), "{json}");
+
+        let licence = arak.apple_licence().unwrap();
+        assert!(licence.len() > 1000 && !licence.contains("arak licence"));
+
+        // Found without signing in to Arak; it stops since it is not there.
+        let problem = arak
+            .run(&["play", &key(620)], || false, |_| {})
+            .unwrap_err();
+        assert_eq!(problem, Problem::Other("Portal 2 is not installed".into()));
+    }
+
     #[cfg(unix)]
     #[test]
     fn runs_arak() {
