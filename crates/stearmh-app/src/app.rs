@@ -218,6 +218,10 @@ pub struct LibraryUi {
     pub libraries: Vec<LibraryFolder>,
     pub updates: HashSet<u32>,
     pub running: HashSet<u32>,
+    /// What is being done to get a game ready.
+    pub status: HashMap<u32, String>,
+    /// Apple's licence for D3DMetal, and the game that waits for it.
+    pub apple_licence: Option<(u32, String)>,
     pub filter: String,
     pub installed_only: bool,
     pub sort: GameSort,
@@ -355,6 +359,7 @@ impl LibraryUi {
         self.properties_for.is_some()
             || self.confirm_uninstall.is_some()
             || self.new_collection.is_some()
+            || self.apple_licence.is_some()
             || self.rename_collection.is_some()
             || self.confirm_delete_collection.is_some()
     }
@@ -1014,6 +1019,7 @@ impl StearmhApp {
                         d.rate = 0.0;
                         d.error = error.clone();
                     }
+                    self.library.status.remove(&app_id);
                     match error {
                         None => self.toast(format!("{name} is ready to play."), false),
                         Some(e) => self.toast(format!("{name}: {e}"), true),
@@ -1024,7 +1030,19 @@ impl StearmhApp {
                         self.library.running.insert(app_id);
                     } else {
                         self.library.running.remove(&app_id);
+                        self.library.status.remove(&app_id);
                     }
+                }
+                Update::GameStatus { app_id, text } => match text {
+                    Some(text) => {
+                        self.library.status.insert(app_id, text);
+                    }
+                    None => {
+                        self.library.status.remove(&app_id);
+                    }
+                },
+                Update::AppleLicence { app_id, text } => {
+                    self.library.apple_licence = Some((app_id, text));
                 }
             }
         }
@@ -1397,6 +1415,7 @@ impl eframe::App for StearmhApp {
         {
             client.stop_if_started();
         }
+        crate::windows_games::finish(&self.dirs);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {

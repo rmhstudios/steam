@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
-use stearmh_library::{Dirs, InstalledApp, LibraryFolder, Settings};
+use stearmh_library::{Dirs, InstalledApp, LibraryFolder, Settings, arak};
 use stearmh_steam::apps::OwnedGame;
 use stearmh_steam::auth::{AuthSession, Confirmation, Tokens};
 use stearmh_steam::community::{Community, Feed, Found, Hub, Section};
@@ -26,7 +26,7 @@ use stearmh_vdf::KeyValues;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use crate::credentials;
+use crate::{credentials, windows_games};
 
 /// The message of a download that stopped because the user paused it.
 pub const PAUSED: &str = "Paused";
@@ -65,6 +65,8 @@ pub enum Command {
     CancelDownload(u32),
     Uninstall(u32),
     Launch(u32),
+    /// The user accepted Apple's licence for D3DMetal, which this game needs.
+    AcceptAppleLicence(u32),
     RequestFreeLicense(u32),
     SetPersonaState(EPersonaState),
     SendChat {
@@ -194,6 +196,16 @@ pub enum Update {
         app_id: u32,
         running: bool,
     },
+    /// What is being done to get a game ready, until it is.
+    GameStatus {
+        app_id: u32,
+        text: Option<String>,
+    },
+    /// A Windows game needs the user to accept Apple's licence for D3DMetal.
+    AppleLicence {
+        app_id: u32,
+        text: String,
+    },
 }
 
 /// Something a profile page needs.
@@ -266,11 +278,11 @@ impl BackendHandle {
     }
 }
 
-struct Shared {
+pub struct Shared {
     ui_tx: std::sync::mpsc::Sender<Update>,
     egui: egui::Context,
     runtime: tokio::runtime::Handle,
-    dirs: Dirs,
+    pub dirs: Dirs,
     settings: Mutex<Settings>,
     client: Mutex<Option<SteamClient>>,
     auth: tokio::sync::Mutex<Option<(AuthSession, bool)>>,
@@ -285,10 +297,10 @@ struct Shared {
     friends: Mutex<HashSet<SteamId>>,
 }
 
-type S = Arc<Shared>;
+pub type S = Arc<Shared>;
 
 impl Shared {
-    fn emit(&self, u: Update) {
+    pub fn emit(&self, u: Update) {
         let _ = self.ui_tx.send(u);
         self.egui.request_repaint();
     }
@@ -322,7 +334,13 @@ impl Shared {
             .expect("settings lock")
             .extra_libraries
             .clone();
-        stearmh_library::discover_libraries(&self.dirs, &extra)
+        let mut libraries = stearmh_library::discover_libraries(&self.dirs, &extra);
+        if arak::supported()
+            && let Some(home) = arak::home()
+        {
+            libraries.extend(arak::libraries(&home));
+        }
+        libraries
     }
 }
 
@@ -472,7 +490,12 @@ async fn handle(s: S, cmd: Command) {
         }
         Command::Uninstall(app_id) => uninstall(&s, app_id).await,
         Command::Launch(app_id) => {
-            if let Err(e) = launch(&s, app_id).await {
+            if let Err(e) = launch(&s, app_id, false).await {
+                s.emit(Update::Error(e));
+            }
+        }
+        Command::AcceptAppleLicence(app_id) => {
+            if let Err(e) = launch(&s, app_id, true).await {
                 s.emit(Update::Error(e));
             }
         }
@@ -1253,18 +1276,36 @@ async fn install(s: &S, app_id: u32, library: Option<PathBuf>) {
         let app = info
             .get(&app_id)
             .ok_or_else(|| "Steam returned no information for this app.".to_owned())?;
-        let plan = content::plan_from_appinfo(app_id, app, TargetOs::current(), "public")
-            .map_err(|e| e.to_string())?;
+        let existing = stearmh_library::scan(&s.libraries()).remove(&app_id);
+        // Where the Windows build goes, if that is the one to install.
+        let bottle = match &existing {
+            Some(a) if is_in_bottle(a) => Some(a.library.clone()),
+            None if arak::supported() && content::mac_needs_windows_build(app) => {
+                arak::home().map(|h| arak::install_library(&h))
+            }
+            _ => None,
+        };
+        let os = match bottle {
+            Some(_) => TargetOs::Windows,
+            None => TargetOs::current(),
+        };
+        let plan =
+            content::plan_from_appinfo(app_id, app, os, "public").map_err(|e| e.to_string())?;
         s.emit(Update::DownloadStarted {
             app_id,
             name: plan.name.clone(),
         });
 
+        let arak = match (&bottle, &existing) {
+            (Some(_), None) => Some(windows_games::set_up(s, app_id, &token).await?),
+            _ => None,
+        };
+
         // Prefer the library that already holds the game, then the requested/default one.
-        let existing = stearmh_library::scan(&s.libraries()).remove(&app_id);
         let lib = existing
             .as_ref()
             .map(|a| a.library.clone())
+            .or(bottle)
             .or_else(|| library.map(LibraryFolder::new))
             .unwrap_or_else(|| s.dirs.default_library());
         let mut record = existing.unwrap_or_else(|| InstalledApp {
@@ -1285,6 +1326,16 @@ async fn install(s: &S, app_id: u32, library: Option<PathBuf>) {
             | stearmh_library::state::UPDATE_REQUIRED
             | stearmh_library::state::UPDATE_RUNNING;
         stearmh_library::write_manifest(&record).map_err(|e| e.to_string())?;
+        // Arak judges games it can see, and nothing is downloaded yet.
+        if let Some(arak) = arak
+            && windows_games::is_blocked(&arak, app_id).await
+        {
+            let _ = std::fs::remove_file(record.library.manifest_path(app_id));
+            return Err(
+                "its anti-cheat only allows Windows PCs, so it cannot run on a Mac.".into(),
+            );
+        }
+        s.emit(Update::GameStatus { app_id, text: None });
         refresh_installed(s).await;
 
         let (tx, mut rx) = tokio::sync::watch::channel(Progress::default());
@@ -1357,7 +1408,12 @@ async fn uninstall(s: &S, app_id: u32) {
     refresh_installed(s).await;
 }
 
-async fn launch(s: &S, app_id: u32) -> Result<(), String> {
+/// Whether an installed game is a Windows build that runs through Arak.
+fn is_in_bottle(app: &InstalledApp) -> bool {
+    arak::supported() && arak::home().is_some_and(|h| arak::holds(&h, &app.library))
+}
+
+async fn launch(s: &S, app_id: u32, accept_licence: bool) -> Result<(), String> {
     let s2 = s.clone();
     let installed = tokio::task::spawn_blocking(move || stearmh_library::scan(&s2.libraries()))
         .await
@@ -1366,6 +1422,11 @@ async fn launch(s: &S, app_id: u32) -> Result<(), String> {
         .get(&app_id)
         .ok_or("This game is not installed.")?
         .clone();
+    if is_in_bottle(&app) {
+        let result = windows_games::play(s, &app, accept_licence).await;
+        load_owned_games(s).await;
+        return result;
+    }
     let info = app_info(s, &[app_id]).await;
     let options = info
         .get(&app_id)
@@ -1385,7 +1446,7 @@ async fn launch(s: &S, app_id: u32) -> Result<(), String> {
     if !cfg!(windows) {
         fitting.retain(|o| !o.executable.to_ascii_lowercase().ends_with(".exe"));
         if fitting.is_empty() {
-            return Err("This game only runs on Windows. Compatibility-layer (Proton/Wine) launching is on the roadmap.".into());
+            return Err("This game only runs on Windows.".into());
         }
     }
     fitting.sort_by_key(|o| {
@@ -1512,7 +1573,7 @@ async fn warm_up_steam(s: &S) {
         };
         let needed = stearmh_library::scan(&s.libraries())
             .values()
-            .any(|a| a.is_fully_installed() && ships_steamworks(&a.path()));
+            .any(|a| a.is_fully_installed() && !is_in_bottle(a) && ships_steamworks(&a.path()));
         if needed && let Err(e) = client.ensure_ready() {
             tracing::warn!("could not start Steam: {e}");
         }

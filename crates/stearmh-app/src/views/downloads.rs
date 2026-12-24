@@ -95,7 +95,13 @@ fn item(app: &mut StearmhApp, ui: &mut egui::Ui, app_id: u32) {
                         ui.label(RichText::new("Completed").color(pal.text_dim));
                     }
                     (None, false) => {
-                        super::game::download_status(ui, &progress, rate, width.min(560.0));
+                        super::game::download_status(
+                            ui,
+                            &progress,
+                            rate,
+                            app.library.status.get(&app_id).map(String::as_str),
+                            width.min(560.0),
+                        );
                         if progress.total_files > 0 {
                             ui.label(
                                 RichText::new(format!(

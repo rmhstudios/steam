@@ -169,10 +169,16 @@ fn play_bar(app: &mut StearmhApp, ui: &mut Ui, app_id: u32) {
                         app.send(Command::CancelDownload(app_id));
                     }
                     let w = (ui.available_width() - 130.0).clamp(160.0, 520.0);
-                    download_status(ui, &progress, rate, w);
+                    let status = app.library.status.get(&app_id).map(String::as_str);
+                    download_status(ui, &progress, rate, status, w);
                 } else {
                     main_button(app, ui, app_id);
-                    stats(app, ui, app_id);
+                    match app.library.status.get(&app_id) {
+                        Some(text) => {
+                            ui.label(RichText::new(text).size(14.0).color(pal.text_bright));
+                        }
+                        None => stats(app, ui, app_id),
+                    }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -217,10 +223,12 @@ fn main_button(app: &mut StearmhApp, ui: &mut Ui, app_id: u32) {
 }
 
 /// Phase, size and speed above a bar with the percentage in its middle.
+/// `status` says more than the phase about what is done before downloading.
 pub fn download_status(
     ui: &mut Ui,
     progress: &stearmh_steam::content::Progress,
     rate: f64,
+    status: Option<&str>,
     width: f32,
 ) {
     let pal = theme::p();
@@ -233,6 +241,7 @@ pub fn download_status(
             _ => ("DOWNLOADING", Some(fraction(progress))),
         };
         ui.horizontal(|ui| {
+            let name = status.map_or_else(|| name.to_owned(), theme::caps);
             ui.label(RichText::new(name).size(12.0).medium().color(pal.accent));
             if progress.total_bytes > 0 {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

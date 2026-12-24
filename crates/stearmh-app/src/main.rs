@@ -13,6 +13,7 @@ mod links;
 mod theme;
 mod views;
 mod webview;
+mod windows_games;
 
 use eframe::egui;
 

@@ -1196,6 +1196,33 @@ pub fn dialogs(app: &mut StearmhApp, ctx: &egui::Context) {
             app.library.properties_for = None;
         }
     }
+    if let Some((app_id, text)) = app.library.apple_licence.take() {
+        let name = app.game_name(app_id);
+        let mut answered = false;
+        egui::Modal::new(egui::Id::unique("apple-licence")).show(ctx, |ui| {
+            ui.set_width(560.0);
+            ui.heading("Apple's licence for D3DMetal");
+            ui.label(format!(
+                "{name} draws with D3DMetal, which Apple provides under a licence of its own. \
+                 You only need to accept it once."
+            ));
+            ui.add_space(8.0);
+            ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                ui.label(RichText::new(&text).size(12.0));
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if theme::blue_button(ui, "Accept and play", Vec2::new(150.0, 32.0)).clicked() {
+                    app.send(Command::AcceptAppleLicence(app_id));
+                    answered = true;
+                }
+                answered |= ui.button("Cancel").clicked();
+            });
+        });
+        if !answered {
+            app.library.apple_licence = Some((app_id, text));
+        }
+    }
     if let Some(app_id) = app.library.confirm_uninstall {
         let name = app.game_name(app_id);
         egui::Modal::new(egui::Id::unique("confirm-uninstall")).show(ctx, |ui| {

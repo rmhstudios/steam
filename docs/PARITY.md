@@ -38,7 +38,7 @@ is not started.
 | Install, update, resume, verify, uninstall | Done | SteamPipe; Steam-compatible layout; installs into Steam's own library by default |
 | Multiple library folders | Partial | Reads the official client's folders; adding new folders comes from settings |
 | Launch native games | Done | Launch options, SteamAppId environment |
-| Launch Windows games on Linux/macOS (Proton/Wine) | Planned | |
+| Launch Windows games on Linux/macOS (Proton/Wine) | Partial | macOS on Apple silicon, through [Arak](https://github.com/rmhstudios/arak), which runs as a separate program. Launch options set in STEArMh do not apply to these games yet. Linux is planned |
 | Game pages | Partial | Hero art, play bar, achievements, friends who play, news and links, laid out like Steam's; no DLC, screenshots or trading card sections yet |
 | Favorites, collections, hidden games | Partial | Right-click a game; kept on this computer, not synced with Steam. No dynamic collections |
 | Right-click menus | Done | Games, friends, profiles |

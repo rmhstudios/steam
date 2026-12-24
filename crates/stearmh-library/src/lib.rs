@@ -11,6 +11,7 @@ use std::process::{Child, Command};
 use serde::{Deserialize, Serialize};
 use stearmh_vdf::{KeyValues, Value};
 
+pub mod arak;
 pub mod steam_client;
 
 /// Errors from library operations.
@@ -279,6 +280,10 @@ pub fn discover_libraries(dirs: &Dirs, extra: &[PathBuf]) -> Vec<LibraryFolder> 
     libs
 }
 
+/// "Steamworks Common Redistributables", which the official client lists as if
+/// it were a game.
+const REDISTRIBUTABLES: u32 = 228_980;
+
 /// Scans libraries for installed apps. The first library that has an app wins.
 pub fn scan(libraries: &[LibraryFolder]) -> BTreeMap<u32, InstalledApp> {
     let mut apps = BTreeMap::new();
@@ -299,7 +304,9 @@ pub fn scan(libraries: &[LibraryFolder]) -> BTreeMap<u32, InstalledApp> {
                 tracing::warn!(path = %entry.path().display(), "unreadable app manifest");
                 continue;
             };
-            if let Some(app) = InstalledApp::from_manifest(&kv, lib) {
+            if let Some(app) = InstalledApp::from_manifest(&kv, lib)
+                && app.app_id != REDISTRIBUTABLES
+            {
                 apps.entry(app.app_id).or_insert(app);
             }
         }

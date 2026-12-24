@@ -5108,6 +5108,7 @@ dependencies = [
  "open",
  "qrcode",
  "sha1",
+ "sha2",
  "skrifa",
  "stearmh-library",
  "stearmh-steam",
