@@ -878,7 +878,7 @@ fn segment_fraction(style: &str) -> Option<f32> {
     if parts.len() < 2 {
         return None;
     }
-    (total > 0.0).then(|| (total - locked) / total)
+    (total > 0.0).then_some((total - locked) / total)
 }
 
 /// `65 / 641 Achievements` as a fraction.
