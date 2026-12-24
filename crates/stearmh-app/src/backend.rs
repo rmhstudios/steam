@@ -55,6 +55,8 @@ pub enum Command {
     StoreSearch(String),
     LoadAppDetails(u32),
     RefreshLibrary,
+    /// Get the official client ready in the background for installed games.
+    WarmUpSteam,
     LoadOwnedGames,
     Install {
         app_id: u32,
@@ -460,6 +462,7 @@ async fn handle(s: S, cmd: Command) {
             s.emit(Update::AppDetails(app_id, r));
         }
         Command::RefreshLibrary => refresh_installed(&s).await,
+        Command::WarmUpSteam => warm_up_steam(&s).await,
         Command::LoadOwnedGames => load_owned_games(&s).await,
         Command::Install { app_id, library } => install(&s, app_id, library).await,
         Command::CancelDownload(app_id) => {
@@ -1421,7 +1424,7 @@ async fn launch(s: &S, app_id: u32) -> Result<(), String> {
         app_id,
         running: true,
     });
-    let steam = prepare_steam(s, app.path(), program).await;
+    let steam = prepare_steam(app.path(), program).await;
     let mut child = match stearmh_library::launch(&spec, app_id) {
         Ok(child) => child,
         Err(e) => {
@@ -1497,13 +1500,32 @@ impl SteamService {
     }
 }
 
+/// Starts the official client ahead of time if an installed game will need it,
+/// so that Play does not have to wait for it.
+async fn warm_up_steam(s: &S) {
+    use stearmh_library::steam_client::{SteamClient, ships_steamworks};
+
+    let s = s.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let Some(client) = SteamClient::find().filter(|c| !c.is_running()) else {
+            return;
+        };
+        let needed = stearmh_library::scan(&s.libraries())
+            .values()
+            .any(|a| a.is_fully_installed() && ships_steamworks(&a.path()));
+        if needed && let Err(e) = client.ensure_ready() {
+            tracing::warn!("could not start Steam: {e}");
+        }
+    })
+    .await;
+}
+
 /// Gets the official client running in the background if the game needs it.
 ///
 /// Problems are not fatal: many games treat Steam as optional.
-async fn prepare_steam(s: &S, install_path: PathBuf, program: PathBuf) -> SteamService {
+async fn prepare_steam(install_path: PathBuf, program: PathBuf) -> SteamService {
     use stearmh_library::steam_client::{Readiness, SteamClient, needs_steam_client};
 
-    let s = s.clone();
     tokio::task::spawn_blocking(move || {
         if !needs_steam_client(&install_path, &program) {
             return SteamService::NotNeeded;
@@ -1511,11 +1533,6 @@ async fn prepare_steam(s: &S, install_path: PathBuf, program: PathBuf) -> SteamS
         let Some(client) = SteamClient::find() else {
             return SteamService::Missing;
         };
-        if !client.is_running() {
-            s.emit(Update::Toast(
-                "Starting Steam in the background\u{2026}".into(),
-            ));
-        }
         match client.ensure_ready() {
             Ok(Readiness::Ready) => SteamService::Ready,
             Ok(Readiness::NotSignedIn) => SteamService::NotSignedIn,

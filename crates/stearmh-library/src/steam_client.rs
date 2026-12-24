@@ -4,12 +4,15 @@
 //! client on the same machine. Without one, games that rely on it for
 //! ownership checks, achievements or multiplayer quit at startup. When such a
 //! game is launched, STEArMh starts the installed client with `-silent` (no
-//! main window, only the tray icon) and waits until it is signed in.
+//! main window, only the tray icon) and waits until it is signed in. A client
+//! that would have to show its sign-in window is not started at all.
 
 use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::Error;
@@ -21,6 +24,14 @@ const START_TIMEOUT: Duration = Duration::from_secs(90);
 /// to finish signing in or sitting offline or at its sign-in window.
 const RUNNING_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Options for a client that stays out of sight: no main window, and no
+/// friends window opening by itself.
+const HIDDEN_ARGS: [&str; 2] = ["-silent", "-nofriendsui"];
+/// Whether STEArMh started the client.
+static STARTED: AtomicBool = AtomicBool::new(false);
+/// Held while starting the client, so that two launches at once do not start
+/// it twice: a second start can make an open client show its window.
+static STARTING: Mutex<()> = Mutex::new(());
 /// The client accepts game connections slightly after it reports a sign-in.
 const SETTLE: Duration = Duration::from_secs(2);
 
@@ -39,7 +50,7 @@ const MAX_SCAN_ENTRIES: usize = 200_000;
 pub enum Readiness {
     /// Running and signed in.
     Ready,
-    /// Running, but no sign-in was seen in time.
+    /// Not signed in, or no sign-in was seen in time.
     NotSignedIn,
 }
 
@@ -57,8 +68,10 @@ fn has_steam_drm(program: &Path) -> bool {
     read.is_ok() && head.starts_with(b"MZ") && head.windows(8).any(|w| w == b".bind\0\0\0")
 }
 
+/// Whether a game's files include the Steamworks library.
+///
 /// Searches breadth-first, since the library usually sits near the top.
-fn ships_steamworks(install_path: &Path) -> bool {
+pub fn ships_steamworks(install_path: &Path) -> bool {
     let mut queue = VecDeque::from([install_path.to_owned()]);
     let mut seen = 0;
     while let Some(dir) = queue.pop_front() {
@@ -114,14 +127,19 @@ impl SteamClient {
     /// Starts the client without a window if it is not running, then waits
     /// until it is signed in. Blocks for up to 90 seconds.
     ///
-    /// With no remembered sign-in, the client shows its own sign-in window.
+    /// A client without a remembered sign-in is not started, since it could
+    /// only show its sign-in window.
     pub fn ensure_ready(&self) -> Result<Readiness, Error> {
+        let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
         let (log_start, timeout) = if self.is_running() {
             (0, RUNNING_TIMEOUT)
+        } else if !self.remembers_sign_in() {
+            return Ok(Readiness::NotSignedIn);
         } else {
             // Only what the new process logs counts as its sign-in.
             let log_start = std::fs::metadata(self.log()).map_or(0, |m| m.len());
             self.start()?;
+            STARTED.store(true, Ordering::Relaxed);
             (log_start, START_TIMEOUT)
         };
         let started = timeout == START_TIMEOUT;
@@ -138,6 +156,30 @@ impl SteamClient {
             }
             std::thread::sleep(POLL_INTERVAL);
         }
+    }
+
+    /// Closes the client if STEArMh started it, so nothing is left behind.
+    /// A client the user opened is left alone. So is one on macOS, which has
+    /// no known way to close it without asking the user for permission.
+    pub fn stop_if_started(&self) {
+        let started_by_us = STARTED.load(Ordering::Relaxed);
+        if cfg!(target_os = "macos") || !started_by_us || !self.is_running() {
+            return;
+        }
+        if let Err(e) = Command::new(&self.program)
+            .arg("-shutdown")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            tracing::warn!("could not close Steam: {e}");
+        }
+    }
+
+    fn remembers_sign_in(&self) -> bool {
+        std::fs::read_to_string(self.root.join("config").join("loginusers.vdf"))
+            .is_ok_and(|text| has_remembered_user(&text))
     }
 
     fn start(&self) -> Result<(), Error> {
@@ -159,6 +201,27 @@ impl SteamClient {
     fn log(&self) -> PathBuf {
         self.root.join("logs").join("connection_log.txt")
     }
+}
+
+/// Whether the account last used in the client, as listed in its
+/// `loginusers.vdf`, signs in again without asking.
+fn has_remembered_user(text: &str) -> bool {
+    let Ok(kv) = stearmh_vdf::parse_text(text) else {
+        return false;
+    };
+    let users: Vec<_> = kv
+        .obj("users")
+        .into_iter()
+        .flat_map(|u| u.iter())
+        .filter_map(|(_, v)| v.as_object())
+        .collect();
+    users
+        .iter()
+        .find(|u| u.str("MostRecent") == Some("1"))
+        .or(users.first())
+        .is_some_and(|u| {
+            u.str("RememberPassword") != Some("0") && u.str("AllowAutoLogin") != Some("0")
+        })
 }
 
 /// Whether the client's connection log, read from byte `start`, ends in the
@@ -251,7 +314,7 @@ mod platform {
 
     pub fn start_command(program: &Path) -> Command {
         let mut cmd = Command::new(program);
-        cmd.arg("-silent");
+        cmd.args(HIDDEN_ARGS);
         cmd
     }
 }
@@ -287,7 +350,8 @@ mod platform {
         let mut cmd = Command::new("open");
         cmd.args(["-g", "-j", "-a"])
             .arg(program)
-            .args(["--args", "-silent"]);
+            .arg("--args")
+            .args(HIDDEN_ARGS);
         cmd
     }
 }
@@ -329,7 +393,7 @@ mod platform {
     /// closing Steam under a running game.
     pub fn start_command(program: &Path) -> Command {
         let mut cmd = Command::new(program);
-        cmd.arg("-silent").process_group(0);
+        cmd.args(HIDDEN_ARGS).process_group(0);
         cmd
     }
 }
@@ -377,6 +441,21 @@ mod tests {
         assert!(!log_shows_sign_in(&log, 0));
     }
 
+    #[test]
+    fn remembered_sign_in() {
+        let users = |body: &str| has_remembered_user(&format!("\"users\" {{ {body} }}"));
+        assert!(!users(""));
+        assert!(!has_remembered_user("not a \" list"));
+        assert!(users(r#""1" { "RememberPassword" "1" "MostRecent" "1" }"#));
+        assert!(!users(r#""1" { "RememberPassword" "0" "MostRecent" "1" }"#));
+        assert!(!users(r#""1" { "AllowAutoLogin" "0" "mostrecent" "1" }"#));
+        // The account last used decides.
+        assert!(!users(
+            r#""1" { "RememberPassword" "1" "MostRecent" "0" }
+               "2" { "RememberPassword" "0" "MostRecent" "1" }"#
+        ));
+    }
+
     /// Runs a stand-in `steam` that records its arguments and "signs in".
     #[cfg(target_os = "linux")]
     #[test]
@@ -393,22 +472,40 @@ mod tests {
         };
         std::fs::write(
             &client.program,
-            "#!/bin/sh\ncd \"$(dirname \"$0\")\"\necho \"$@\" >> args\necho $$ > steam.pid\n\
+            "#!/bin/sh\ncd \"$(dirname \"$0\")\"\necho \"$@\" >> args\n\
+             if [ \"$1\" = -shutdown ]; then touch stop; exit; fi\necho $$ > steam.pid\n\
              echo '[2026-01-31 12:00:00] [Logged On, 4, 7] [U:1:1] ok' >> logs/connection_log.txt\n\
-             while [ ! -e stop ]; do sleep 0.1; done\n",
+             while [ -e steam ] && [ ! -e stop ]; do sleep 0.1; done\n",
         )
         .unwrap();
         std::fs::set_permissions(&client.program, PermissionsExt::from_mode(0o755)).unwrap();
 
+        // Never signed in: starting it would show the sign-in window.
+        assert_eq!(client.ensure_ready().unwrap(), Readiness::NotSignedIn);
+        assert!(!root.join("args").exists());
+
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(
+            root.join("config/loginusers.vdf"),
+            r#""users" { "1" { "RememberPassword" "1" "MostRecent" "1" } }"#,
+        )
+        .unwrap();
         assert!(!client.is_running());
         let first = client.ensure_ready();
         let second = client.ensure_ready();
+        client.stop_if_started();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while client.is_running() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let closed = !client.is_running();
         std::fs::write(root.join("stop"), "").unwrap();
+        assert!(closed);
         assert_eq!(first.unwrap(), Readiness::Ready);
         assert_eq!(second.unwrap(), Readiness::Ready);
         assert_eq!(
             std::fs::read_to_string(root.join("args")).unwrap(),
-            "-silent\n"
+            "-silent -nofriendsui\n-shutdown\n"
         );
     }
 }

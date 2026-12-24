@@ -34,10 +34,12 @@ games that STEArMh downloads, and STEArMh recognises the official client's.
   where Steam would put it. The library also includes Properties (launch options, verify files, browse
   local files, uninstall) and other Steam library folders it finds.
 - **Steamworks games.** Achievements, multiplayer and Steam DRM need a Steam
-  client running on the same machine. When you press Play on such a game,
-  STEArMh starts the installed official client in the background (tray icon
-  only), waits for it to sign in, then starts the game. Install it and sign in
-  once with "Remember me", using the account that owns the game. On Linux, use
+  client running on the same machine. If you have such a game installed,
+  STEArMh starts the official client out of sight when it opens (no windows,
+  only Steam's tray icon) and closes it again when you quit, unless a game is
+  still running. On macOS the client stays open. Install it and sign in once
+  with "Remember me", using the account that owns the games; until then
+  STEArMh does not start it, so its sign-in window never pops up. On Linux, use
   the native package: Flatpak and Snap copies cannot serve games outside their
   sandbox.
 - **Downloads.** Parallel chunk downloads from SteamPipe. Every chunk is

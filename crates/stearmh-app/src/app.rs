@@ -396,6 +396,9 @@ impl StearmhApp {
             backend::spawn(runtime, cc.egui_ctx.clone(), dirs.clone(), settings.clone());
         backend.send(Command::LoadStoreFront);
         backend.send(Command::RefreshLibrary);
+        if !start_offline {
+            backend.send(Command::WarmUpSteam);
+        }
 
         let mut login = LoginUi {
             account: settings.last_account.clone().unwrap_or_default(),
@@ -1387,6 +1390,15 @@ fn merge_persona(into: &mut Persona, p: Persona) {
 }
 
 impl eframe::App for StearmhApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // A running game still needs the client.
+        if self.library.running.is_empty()
+            && let Some(client) = stearmh_library::steam_client::SteamClient::find()
+        {
+            client.stop_if_started();
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.handle_updates(&ctx);
