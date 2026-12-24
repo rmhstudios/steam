@@ -4,17 +4,25 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Align, Color32, Layout, Margin, RichText, Vec2};
+use eframe::egui::{self, Align, Layout, Margin, RichText, Vec2};
 use stearmh_library::{Dirs, InstalledApp, LibraryFolder, Settings};
 use stearmh_steam::apps::OwnedGame;
+use stearmh_steam::community::{Card, Found, Hub};
 use stearmh_steam::content::Progress;
-use stearmh_steam::store::{AppDetails, SearchItem, StoreFront};
+use stearmh_steam::game::{Achievement, Branding, FriendsWhoPlay, NewsItem};
+use stearmh_steam::profile::{Comments, Item, Profile};
+use stearmh_steam::store::{AppDetails, ItemAssets, SearchItem, StoreFront};
 use stearmh_steam::{EFriendRelationship, EPersonaState, Persona, SteamId};
 
-use crate::backend::{self, BackendHandle, ChatLine, Command, LoginStage, Update};
+use crate::backend::{
+    self, BackendHandle, ChatLine, Command, GamePart, LoginStage, ProfileReply, ProfileRequest,
+    Update,
+};
+use crate::links::{self, Target};
+use crate::webview::{self, WebPane};
 use crate::{images, theme, views};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tab {
     Store,
     Library,
@@ -28,12 +36,47 @@ pub enum StorePage {
     Home,
     Search(String),
     App(u32),
+    /// Any other store page, such as the wishlist.
+    Url(String),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum LibraryPage {
     Home,
     Game(u32),
+    Collections,
+    Collection(String),
+}
+
+/// The community's tabs.
+pub use stearmh_steam::community::Section as CommunitySection;
+
+/// Part of a Steam profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ProfileSection {
+    #[default]
+    Main,
+    Activity,
+    Games,
+    Friends,
+    Groups,
+    Screenshots,
+    Artwork,
+    Videos,
+    Workshop,
+    Reviews,
+    Guides,
+    Badges,
+    Inventory,
+    Comments,
+}
+
+/// A profile page: whose, and which part.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct ProfilePage {
+    /// `profiles/<SteamID>` or `id/<name>`; `None` is the signed-in user.
+    pub user: Option<String>,
+    pub section: ProfileSection,
 }
 
 /// A navigation location, for back/forward.
@@ -42,6 +85,10 @@ pub struct Location {
     pub tab: Tab,
     pub store: StorePage,
     pub library: LibraryPage,
+    pub community: CommunitySection,
+    pub profile: ProfilePage,
+    /// A Steam community web page shown in the tab instead of a native one.
+    pub web: Option<String>,
 }
 
 pub struct LoginUi {
@@ -72,6 +119,97 @@ pub struct StoreUi {
     pub screenshot_index: HashMap<u32, usize>,
 }
 
+/// The visited profiles and what has been loaded of them.
+#[derive(Default)]
+pub struct ProfileUi {
+    pub visited: HashMap<String, ProfileState>,
+}
+
+#[derive(Default)]
+pub struct ProfileState {
+    pub main: Option<Result<Box<Profile>, String>>,
+    /// Everything but the front page, by what was asked for.
+    pub parts: HashMap<ProfileRequest, Result<ProfileReply, String>>,
+    asked: HashSet<ProfileRequest>,
+    pub comments: Option<Comments>,
+    /// The comment being written, and whether it is being sent.
+    pub draft: String,
+    pub sending: bool,
+    pub filter: String,
+    pub games: GameSort,
+    pub recent_only: bool,
+    /// Page numbers per section.
+    pub pages: HashMap<ProfileSection, u32>,
+    pub inventory: InventoryUi,
+}
+
+#[derive(Default)]
+pub struct InventoryUi {
+    pub place: Option<(u32, String)>,
+    pub items: Vec<Item>,
+    pub total: u64,
+    pub next: Option<String>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub selected: Option<String>,
+}
+
+/// The community page's feed and searches.
+#[derive(Default)]
+pub struct CommunityUi {
+    /// The tab and order the cards belong to.
+    pub showing: Option<(CommunitySection, bool)>,
+    pub recent: bool,
+    pub cards: Vec<Card>,
+    pub page: u32,
+    pub loading: bool,
+    pub ended: bool,
+    pub error: Option<String>,
+    pub hubs: Option<Vec<Hub>>,
+    pub hubs_asked: bool,
+    pub hub_term: String,
+    pub hub_results: Option<(String, Result<Vec<Hub>, String>)>,
+    pub people_term: String,
+    pub people_results: Option<(String, Result<Vec<Found>, String>)>,
+    /// When a search was last typed in, to wait for a pause.
+    pub typed: Option<Instant>,
+}
+
+/// The order of the library's game grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GameSort {
+    #[default]
+    Name,
+    Playtime,
+    LastPlayed,
+}
+
+impl GameSort {
+    pub const ALL: [GameSort; 3] = [GameSort::Name, GameSort::Playtime, GameSort::LastPlayed];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GameSort::Name => "Alphabetical",
+            GameSort::Playtime => "Hours Played",
+            GameSort::LastPlayed => "Last Played",
+        }
+    }
+}
+
+/// Details of one game, filled in as they arrive.
+#[derive(Default)]
+pub struct GamePage {
+    /// When its artwork was asked for, until the answer is in.
+    asked: Option<f64>,
+    /// Whether it was loaded, and is still up to date.
+    requested: bool,
+    pub dlc: Vec<u32>,
+    pub news: Option<Result<Vec<NewsItem>, String>>,
+    pub friends: Option<FriendsWhoPlay>,
+    pub achievements: Option<Vec<Achievement>>,
+    pub show_all_achievements: bool,
+}
+
 #[derive(Default)]
 pub struct LibraryUi {
     pub owned: Vec<OwnedGame>,
@@ -82,8 +220,21 @@ pub struct LibraryUi {
     pub running: HashSet<u32>,
     pub filter: String,
     pub installed_only: bool,
+    pub sort: GameSort,
     pub properties_for: Option<u32>,
     pub confirm_uninstall: Option<u32>,
+    /// Artwork file names from the store.
+    pub assets: HashMap<u32, ItemAssets>,
+    assets_asked: HashSet<u32>,
+    /// What the visited game pages show.
+    pub pages: HashMap<u32, GamePage>,
+    /// Hero and logo of games, kept for as long as the app runs.
+    pub branding: HashMap<u32, Branding>,
+    /// The "New collection" dialog: the typed name and the game to add.
+    pub new_collection: Option<(String, Option<u32>)>,
+    /// The "Rename collection" dialog: the old and new names.
+    pub rename_collection: Option<(String, String)>,
+    pub confirm_delete_collection: Option<String>,
 }
 
 #[derive(Default)]
@@ -143,6 +294,10 @@ pub struct StearmhApp {
     pub forward: Vec<Location>,
     pub store: StoreUi,
     pub library: LibraryUi,
+    /// Games about to be opened.
+    pub intent: crate::art::Intent,
+    pub profiles: ProfileUi,
+    pub community: CommunityUi,
     pub friends: FriendsUi,
     pub downloads: BTreeMap<u32, DownloadUi>,
     pub toasts: Vec<Toast>,
@@ -150,6 +305,7 @@ pub struct StearmhApp {
     pub about_open: bool,
     pub settings_draft: Option<Settings>,
     pub web: WebState,
+    pub nav_menu: views::nav::NavMenu,
 }
 
 /// The embedded Steam web pages (see [`crate::webview`]).
@@ -157,19 +313,50 @@ pub struct StearmhApp {
 pub struct WebState {
     /// Whether the platform can host a webview at all.
     pub supported: bool,
-    pub pane: Option<crate::webview::WebPane>,
-    /// Set when creating the pane failed; the native pages are used instead.
+    /// Set when creating a pane failed; the native pages are used instead.
     pub failed: bool,
-    /// The location the pane was last pointed at.
-    pub shown_for: Option<Location>,
+    pub store: Option<WebPane>,
+    pub community: Option<WebPane>,
+    /// Cookies and caches. Declared after the panes, so it is dropped last.
+    context: Option<wry::WebContext>,
     /// The web session (SteamID, access token), applied to every new pane.
-    pub session: Option<(u64, String)>,
+    pub session: Option<webview::Session>,
+    waiting_since: Option<Instant>,
 }
 
 impl WebState {
     /// Whether the embedded pages are in use (otherwise native fallbacks).
     pub fn active(&self) -> bool {
         self.supported && !self.failed
+    }
+
+    fn panes_mut(&mut self) -> impl Iterator<Item = &mut WebPane> {
+        self.store.iter_mut().chain(self.community.iter_mut())
+    }
+
+    /// The pane on screen, if any.
+    pub fn visible_pane(&self) -> Option<&WebPane> {
+        self.store
+            .iter()
+            .chain(self.community.iter())
+            .find(|p| p.is_visible())
+    }
+
+    /// Drops the panes, so they are rebuilt with the current skin's styles.
+    pub fn rebuild(&mut self) {
+        self.store = None;
+        self.community = None;
+    }
+}
+
+impl LibraryUi {
+    /// Whether a dialog of the library's is open.
+    pub fn dialog_open(&self) -> bool {
+        self.properties_for.is_some()
+            || self.confirm_uninstall.is_some()
+            || self.new_collection.is_some()
+            || self.rename_collection.is_some()
+            || self.confirm_delete_collection.is_some()
     }
 }
 
@@ -193,9 +380,12 @@ impl StearmhApp {
             &std::env::var("STEARMH_SKIN").unwrap_or_else(|_| settings.skin.clone()),
         );
         theme::select(skin);
+        theme::set_animations(settings.animations);
         crate::fonts::install(&cc.egui_ctx, skin);
         theme::apply(&cc.egui_ctx, settings.ui_scale);
         egui_extras::install_image_loaders(&cc.egui_ctx);
+        // Keep decoded artwork on the graphics card only.
+        cc.egui_ctx.options_mut(|o| o.reduce_texture_memory = true);
         cc.egui_ctx
             .add_bytes_loader(Arc::new(images::HttpImageLoader::new(
                 dirs.cache.join("images"),
@@ -239,11 +429,17 @@ impl StearmhApp {
                 tab: Tab::Library,
                 store: StorePage::Home,
                 library: LibraryPage::Home,
+                community: CommunitySection::All,
+                profile: ProfilePage::default(),
+                web: None,
             },
             back: Vec::new(),
             forward: Vec::new(),
             store: StoreUi::default(),
             library: LibraryUi::default(),
+            intent: crate::art::Intent::default(),
+            profiles: ProfileUi::default(),
+            community: CommunityUi::default(),
             friends: FriendsUi::default(),
             downloads: BTreeMap::new(),
             toasts: Vec::new(),
@@ -251,9 +447,10 @@ impl StearmhApp {
             about_open: false,
             settings_draft: None,
             web: WebState {
-                supported: crate::webview::init_platform(),
+                supported: webview::init_platform(),
                 ..Default::default()
             },
+            nav_menu: Default::default(),
         }
     }
 
@@ -271,17 +468,267 @@ impl StearmhApp {
     pub fn go_tab(&mut self, tab: Tab) {
         let mut loc = self.location.clone();
         loc.tab = tab;
+        loc.web = None;
         self.navigate(loc);
+    }
+
+    pub fn go_back(&mut self) {
+        if let Some(prev) = self.back.pop() {
+            self.forward
+                .push(std::mem::replace(&mut self.location, prev));
+        }
+    }
+
+    pub fn go_forward(&mut self) {
+        if let Some(next) = self.forward.pop() {
+            self.back.push(std::mem::replace(&mut self.location, next));
+        }
+    }
+
+    pub fn open_store_page(&mut self, page: StorePage) {
+        let mut loc = self.location.clone();
+        loc.tab = Tab::Store;
+        loc.store = page;
+        loc.web = None;
+        if loc == self.location {
+            // Already there by name, but the page may have been browsed away.
+            let url = self.store_url();
+            if let Some(pane) = &mut self.web.store {
+                pane.load(&url);
+            }
+        }
+        self.navigate(loc);
+    }
+
+    /// Shows a community web page in `tab`.
+    pub fn open_web(&mut self, tab: Tab, url: &str) {
+        if !self.web.active() {
+            let _ = open::that_detached(url);
+            return;
+        }
+        let mut loc = self.location.clone();
+        loc.tab = tab;
+        loc.web = Some(url.to_owned());
+        if loc == self.location
+            && let Some(pane) = &mut self.web.community
+        {
+            pane.load(url);
+        }
+        self.navigate(loc);
+    }
+
+    /// Follows any link: Steam addresses open their native page or an
+    /// embedded one, everything else opens in the system browser.
+    pub fn open_url(&mut self, ctx: &egui::Context, url: &str) {
+        match links::target(url) {
+            Some(Target::StoreHome) => self.open_store_page(StorePage::Home),
+            Some(Target::StoreApp(id)) => self.open_store_app(id),
+            Some(Target::StoreWeb) if self.web.active() => {
+                self.open_store_page(StorePage::Url(url.to_owned()));
+            }
+            Some(Target::CommunityHome) => self.open_community(CommunitySection::All),
+            Some(Target::Profile(user, section)) => {
+                let me = self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| user == format!("profiles/{}", s.steam_id.0));
+                self.open_profile((!me).then_some(user), section);
+            }
+            Some(Target::CommunityWeb | Target::OtherSteam) if self.web.active() => {
+                self.open_web(Tab::Community, url);
+            }
+            _ if url.starts_with("https://") || url.starts_with("http://") => {
+                ctx.open_url(egui::OpenUrl::new_tab(url));
+            }
+            _ => {}
+        }
+    }
+
+    pub fn open_library_page(&mut self, page: LibraryPage) {
+        let mut loc = self.location.clone();
+        loc.tab = Tab::Library;
+        loc.library = page;
+        self.navigate(loc);
+    }
+
+    pub fn open_community(&mut self, section: CommunitySection) {
+        let mut loc = self.location.clone();
+        loc.tab = Tab::Community;
+        loc.community = section;
+        loc.web = None;
+        self.navigate(loc);
+    }
+
+    /// Opens a profile page; `user` is `profiles/<SteamID>` or `id/<name>`,
+    /// or `None` for the signed-in user.
+    pub fn open_profile(&mut self, user: Option<String>, section: ProfileSection) {
+        // The activity feed is the one part only the site has.
+        if section == ProfileSection::Activity {
+            let user = user.clone().or_else(|| {
+                self.session
+                    .as_ref()
+                    .map(|s| format!("profiles/{}", s.steam_id.0))
+            });
+            if let Some(user) = user {
+                let path = views::profile::web_path(section);
+                self.open_web(
+                    Tab::Profile,
+                    &format!("https://steamcommunity.com/{user}/{path}"),
+                );
+                return;
+            }
+        }
+        let mut loc = self.location.clone();
+        loc.tab = Tab::Profile;
+        loc.profile = ProfilePage { user, section };
+        loc.web = None;
+        self.navigate(loc);
+    }
+
+    pub fn save_settings(&self) {
+        self.send(Command::SaveSettings(Box::new(self.settings.clone())));
+    }
+
+    /// Whether a game belongs under "Installed": on disk, or on its way there.
+    pub fn is_installed(&self, app_id: u32) -> bool {
+        self.library.installed.contains_key(&app_id)
+            || self.downloads.get(&app_id).is_some_and(|d| !d.finished)
+    }
+
+    /// Asks for part of a profile once. The front page comes first, since
+    /// it tells whose profile it is.
+    pub fn want_profile(&mut self, user: &str, req: ProfileRequest) {
+        let state = self.profiles.visited.entry(user.to_owned()).or_default();
+        let id = match (&state.main, &req) {
+            (_, ProfileRequest::Main) => stearmh_steam::SteamId::default(),
+            (Some(Ok(p)), _) => p.steam_id,
+            _ => return,
+        };
+        // Pages of comments and changes are asked for every time.
+        let again = matches!(
+            req,
+            ProfileRequest::Comments { .. }
+                | ProfileRequest::PostComment(_)
+                | ProfileRequest::DeleteComment(_)
+                | ProfileRequest::Items { .. }
+        );
+        if again || state.asked.insert(req.clone()) {
+            self.send(Command::Profile(user.to_owned(), id, req));
+        }
+    }
+
+    /// Forgets part of a profile so it is asked for again.
+    pub fn forget_profile(&mut self, user: &str) {
+        self.profiles.visited.remove(user);
+    }
+
+    fn profile_reply(
+        &mut self,
+        user: String,
+        req: ProfileRequest,
+        reply: Result<ProfileReply, String>,
+    ) {
+        let Some(state) = self.profiles.visited.get_mut(&user) else {
+            return;
+        };
+        let mut problem = None;
+        match (req, reply) {
+            (ProfileRequest::Main, Ok(ProfileReply::Main(p))) => {
+                state.comments.clone_from(&p.comments);
+                state.main = Some(Ok(p));
+            }
+            (ProfileRequest::Main, Err(e)) => state.main = Some(Err(e)),
+            (ProfileRequest::PostComment(_), r) => {
+                state.sending = false;
+                match r {
+                    Ok(ProfileReply::Comments(c)) => {
+                        state.draft.clear();
+                        state.comments = Some(c);
+                    }
+                    Err(e) => problem = Some(e),
+                    Ok(_) => {}
+                }
+            }
+            (
+                ProfileRequest::DeleteComment(_) | ProfileRequest::Comments { .. },
+                Ok(ProfileReply::Comments(c)),
+            ) => state.comments = Some(c),
+            (ProfileRequest::DeleteComment(_) | ProfileRequest::Comments { .. }, Err(e)) => {
+                problem = Some(e);
+            }
+            (
+                ProfileRequest::Items {
+                    app_id, context, ..
+                },
+                r,
+            ) => {
+                let inv = &mut state.inventory;
+                if inv.place == Some((app_id, context)) {
+                    inv.loading = false;
+                    match r {
+                        Ok(ProfileReply::Items(items)) => {
+                            inv.items.extend(items.list);
+                            inv.total = items.total;
+                            inv.next = items.next;
+                        }
+                        Err(e) => inv.error = Some(e),
+                        Ok(_) => {}
+                    }
+                }
+            }
+            (req, r) => {
+                state.parts.insert(req, r);
+            }
+        }
+        if let Some(e) = problem {
+            self.toast(e, true);
+        }
+    }
+
+    /// Starts loading a game page's details on the first visit.
+    pub fn want_game_page(&mut self, app_id: u32) {
+        let known = self.library.pages.get(&app_id);
+        if known.is_some_and(|p| p.requested) {
+            return;
+        }
+        // A page that is out of date keeps showing what it has meanwhile.
+        let page = self.library.pages.entry(app_id).or_default();
+        page.requested = true;
+        self.send(Command::LoadGame(app_id));
+    }
+
+    /// Whether a game's own artwork is known, or has been waited for long
+    /// enough to go on without it.
+    pub fn branding_settled(&mut self, ctx: &egui::Context, app_id: u32) -> bool {
+        const PATIENCE: f64 = 1.2;
+        if self.library.branding.contains_key(&app_id) {
+            return true;
+        }
+        let now = ctx.input(|i| i.time);
+        let page = self.library.pages.entry(app_id).or_default();
+        let waited = now - *page.asked.get_or_insert(now);
+        if waited < PATIENCE {
+            ctx.request_repaint_after(Duration::from_secs_f64(PATIENCE - waited));
+        }
+        waited >= PATIENCE
+    }
+
+    /// Asks the store for artwork names of any app not asked about yet.
+    pub fn want_assets(&mut self, ids: impl IntoIterator<Item = u32>) {
+        let new: Vec<u32> = ids
+            .into_iter()
+            .filter(|id| self.library.assets_asked.insert(*id))
+            .collect();
+        if !new.is_empty() {
+            self.send(Command::LoadAssets(new));
+        }
     }
 
     pub fn open_store_app(&mut self, app_id: u32) {
         if !self.store.details.contains_key(&app_id) {
             self.send(Command::LoadAppDetails(app_id));
         }
-        let mut loc = self.location.clone();
-        loc.tab = Tab::Store;
-        loc.store = StorePage::App(app_id);
-        self.navigate(loc);
+        self.open_store_page(StorePage::App(app_id));
     }
 
     pub fn open_library_game(&mut self, app_id: u32) {
@@ -382,14 +829,16 @@ impl StearmhApp {
                     steam_id,
                     access_token,
                 } => {
-                    if let Some(pane) = &self.web.pane {
+                    for pane in self.web.panes_mut() {
                         pane.sign_in(steam_id.0, &access_token);
                     }
                     self.web.session = Some((steam_id.0, access_token));
+                    // Signed in, pages show more than they did before.
+                    self.profiles.visited.clear();
                 }
                 Update::LoggedOut => {
                     self.web.session = None;
-                    if let Some(pane) = &self.web.pane {
+                    for pane in self.web.panes_mut() {
                         pane.sign_out();
                     }
                     self.session = None;
@@ -397,6 +846,7 @@ impl StearmhApp {
                     self.library.owned.clear();
                     self.library.owned_loaded = false;
                     self.friends = FriendsUi::default();
+                    self.profiles = ProfileUi::default();
                     self.login.stage = LoginStage::Idle;
                 }
                 Update::Toast(t) => self.toast(t, false),
@@ -406,11 +856,69 @@ impl StearmhApp {
                 Update::AppDetails(id, r) => {
                     self.store.details.insert(id, r);
                 }
+                Update::RememberedAccount { remember, account } => {
+                    self.settings.remember_account = remember;
+                    self.settings.last_account = account;
+                }
+                Update::Profile(user, req, reply) => self.profile_reply(user, req, reply),
+                Update::Feed {
+                    section,
+                    recent,
+                    page,
+                    result,
+                } => {
+                    let c = &mut self.community;
+                    if c.showing == Some((section, recent)) && page == c.page + 1 {
+                        c.loading = false;
+                        c.page = page;
+                        match result {
+                            Ok(feed) => {
+                                c.ended = feed.cards.is_empty();
+                                c.error = None;
+                                // Popular items move between pages.
+                                for card in feed.cards {
+                                    let seen = card.url.is_some()
+                                        && c.cards.iter().any(|o| o.url == card.url);
+                                    if !seen {
+                                        c.cards.push(card);
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                c.page -= 1;
+                                c.error = Some(e);
+                            }
+                        }
+                    }
+                }
+                Update::Hubs(hubs) => self.community.hubs = Some(hubs),
+                Update::HubResults(term, r) => self.community.hub_results = Some((term, r)),
+                Update::PeopleResults(term, r) => self.community.people_results = Some((term, r)),
+                Update::Game(app_id, part) => {
+                    let page = self.library.pages.entry(app_id).or_default();
+                    match part {
+                        GamePart::Branding(b, dlc) => {
+                            page.dlc = dlc;
+                            self.library.branding.insert(app_id, *b);
+                        }
+                        GamePart::News(n) => page.news = Some(n),
+                        GamePart::Friends(f) => page.friends = Some(f),
+                        GamePart::Achievements(a) => page.achievements = Some(a),
+                    }
+                }
+                Update::Assets(found) => self.library.assets.extend(found),
                 Update::OwnedGames(games) => {
+                    // Signing in or finishing a game changes what game pages
+                    // show, so they load afresh on their next visit.
+                    for page in self.library.pages.values_mut() {
+                        page.requested = false;
+                    }
+                    self.want_assets(games.iter().map(|g| g.app_id).collect::<Vec<_>>());
                     self.library.owned = games;
                     self.library.owned_loaded = true;
                 }
                 Update::Installed { apps, libraries } => {
+                    self.want_assets(apps.keys().copied().collect::<Vec<_>>());
                     self.library.installed = apps;
                     self.library.libraries = libraries;
                 }
@@ -527,7 +1035,9 @@ impl StearmhApp {
             Margin::symmetric(8, 4),
             false,
             |ui| {
-                egui::MenuBar::new().ui(ui, |ui| {
+                let config = egui::containers::menu::MenuConfig::new()
+                    .style(theme::menu_style as fn(&mut egui::Style));
+                egui::MenuBar::new().config(config).ui(ui, |ui| {
                     ui.menu_button("STEArMh", |ui| {
                         if ui.button("Settings").clicked() {
                             self.settings_draft = Some(self.settings.clone());
@@ -637,220 +1147,123 @@ impl StearmhApp {
         );
     }
 
-    fn nav_bar(&mut self, ui: &mut egui::Ui) {
-        let pal = theme::p();
-        theme::bar(
-            ui,
-            egui::Panel::top("nav"),
-            pal.nav_bar,
-            Margin {
-                left: 12,
-                right: 12,
-                top: 4,
-                bottom: if pal.nav_style == theme::NavStyle::Text {
-                    8
-                } else {
-                    6
-                },
-            },
-            false,
-            |ui| {
-                ui.horizontal(|ui| {
-                    // On a Steam web page the arrows drive its history, as in
-                    // the official client.
-                    let on_web = self.web.pane.as_ref().is_some_and(|p| p.is_visible());
-                    let back = ui.add_enabled(
-                        on_web || !self.back.is_empty(),
-                        egui::Button::new("<").frame(false),
-                    );
-                    if back.clicked() {
-                        if let (true, Some(pane)) = (on_web, &self.web.pane) {
-                            pane.back();
-                        } else if let Some(prev) = self.back.pop() {
-                            self.forward
-                                .push(std::mem::replace(&mut self.location, prev));
-                        }
-                    }
-                    let fwd = ui.add_enabled(
-                        on_web || !self.forward.is_empty(),
-                        egui::Button::new(">").frame(false),
-                    );
-                    if fwd.clicked() {
-                        if let (true, Some(pane)) = (on_web, &self.web.pane) {
-                            pane.forward();
-                        } else if let Some(next) = self.forward.pop() {
-                            self.back.push(std::mem::replace(&mut self.location, next));
-                        }
-                    }
-                    ui.add_space(16.0);
-                    let profile_label = self
-                        .session
-                        .as_ref()
-                        .map(|s| s.persona_name.clone())
-                        .unwrap_or_else(|| "Profile".into());
-                    for (label, tab) in [
-                        ("Store".to_owned(), Tab::Store),
-                        ("Library".to_owned(), Tab::Library),
-                        ("Community".to_owned(), Tab::Community),
-                        (profile_label, Tab::Profile),
-                    ] {
-                        let active = self.location.tab == tab;
-                        let resp = nav_tab(ui, &label, active);
-                        if resp.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        if resp.clicked() {
-                            if tab == Tab::Store && self.location.tab == Tab::Store {
-                                let mut loc = self.location.clone();
-                                loc.store = StorePage::Home;
-                                self.navigate(loc);
-                            } else {
-                                self.go_tab(tab);
-                            }
-                        }
-                        ui.add_space(if pal.nav_style == theme::NavStyle::Text {
-                            14.0
-                        } else {
-                            4.0
-                        });
-                    }
-                });
-            },
-        );
-    }
-
-    fn status_bar(&mut self, ui: &mut egui::Ui) {
-        let text_color = theme::p().status_bar.text;
-        theme::bar(
-            ui,
-            egui::Panel::bottom("status"),
-            theme::p().status_bar,
-            Margin::symmetric(12, 7),
-            true,
-            |ui| {
-                ui.horizontal(|ui| {
-                    let flat = |text: String| {
-                        egui::Button::new(RichText::new(text).size(13.0).color(text_color))
-                            .frame(false)
-                    };
-                    if ui
-                        .add(flat("+  Add a Game".into()))
-                        .on_hover_text("Find games in the Store")
-                        .clicked()
-                    {
-                        self.go_tab(Tab::Store);
-                    }
-                    let download_text = match self.downloads.values().find(|d| !d.finished) {
-                        Some(d) => format!(
-                            "DOWNLOADING  {}  {:.0}%",
-                            d.name,
-                            fraction(&d.progress) * 100.0
-                        ),
-                        None => "Manage Downloads".into(),
-                    };
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let unread: u32 = self.friends.chats.values().map(|c| c.unread).sum();
-                        let label = if unread > 0 {
-                            format!("Friends & Chat ({unread})")
-                        } else {
-                            "Friends & Chat".into()
-                        };
-                        if ui.add(flat(label)).clicked() {
-                            self.friends.open = !self.friends.open;
-                        }
-                        let center = ui.available_width() / 2.0 - 110.0;
-                        ui.add_space(center.max(0.0));
-                        if ui.add(flat(download_text)).clicked() {
-                            self.go_tab(Tab::Downloads);
-                        }
-                    });
-                });
-            },
-        );
-    }
-
-    /// The Steam web page for the current location.
-    fn web_url(&self) -> String {
-        match (&self.location.tab, &self.location.store) {
-            (Tab::Store, StorePage::App(id)) => format!("https://store.steampowered.com/app/{id}/"),
-            (Tab::Store, StorePage::Search(term)) => format!(
+    /// The store web page for the current location.
+    fn store_url(&self) -> String {
+        match &self.location.store {
+            StorePage::Home => "https://store.steampowered.com/".into(),
+            StorePage::App(id) => format!("https://store.steampowered.com/app/{id}/"),
+            StorePage::Search(term) => format!(
                 "https://store.steampowered.com/search/?term={}",
                 url::form_urlencoded::byte_serialize(term.as_bytes()).collect::<String>()
             ),
-            (Tab::Community, _) => "https://steamcommunity.com/".into(),
-            (Tab::Profile, _) => match &self.session {
-                Some(s) => format!("https://steamcommunity.com/profiles/{}/", s.steam_id.0),
-                None => "https://steamcommunity.com/".into(),
-            },
-            _ => "https://store.steampowered.com/".into(),
+            StorePage::Url(url) => url.clone(),
         }
+    }
+
+    /// Creates the pane for the store or community, hidden and loading `url`.
+    fn make_pane(&mut self, ctx: &egui::Context, frame: &eframe::Frame, store: bool, url: &str) {
+        let dir = self.dirs.data.join("webview");
+        let context = self
+            .web
+            .context
+            .get_or_insert_with(|| webview::context(&dir));
+        let session = self.web.session.as_ref();
+        match WebPane::new(frame, ctx, context, url, session, theme::skin()) {
+            Ok(pane) if store => self.web.store = Some(pane),
+            Ok(pane) => self.web.community = Some(pane),
+            Err(e) => {
+                tracing::warn!("embedded browser unavailable, using built-in pages: {e}");
+                self.web.failed = true;
+            }
+        }
+    }
+
+    /// Loads the store in the background once the app has settled, so the
+    /// Store tab opens at once.
+    fn prewarm(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        if !self.web.active() || self.web.store.is_some() {
+            return;
+        }
+        let waited = self
+            .web
+            .waiting_since
+            .get_or_insert_with(Instant::now)
+            .elapsed();
+        // The page should be requested signed in, so wait briefly for the
+        // web session when there is going to be one.
+        let patience = if self.web.session.is_some() || self.session.is_none() {
+            Duration::from_millis(800)
+        } else {
+            Duration::from_secs(6)
+        };
+        if waited < patience {
+            ctx.request_repaint_after(patience - waited);
+            return;
+        }
+        let url = self.store_url();
+        self.make_pane(ctx, frame, true, &url);
     }
 
     /// Shows the embedded Steam page for the current tab. Returns false when
     /// the webview cannot be used, so the native page is drawn instead.
     fn web_page(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) -> bool {
-        if self.web.pane.is_none() {
-            let dir = self.dirs.data.join("webview");
-            match crate::webview::WebPane::new(frame, &self.web_url(), &dir, theme::skin()) {
-                Ok(pane) => {
-                    if let Some((id, token)) = &self.web.session {
-                        pane.sign_in(*id, token);
-                    }
-                    self.web.pane = Some(pane);
-                    self.web.shown_for = Some(self.location.clone());
-                }
-                Err(e) => {
-                    tracing::warn!("embedded browser unavailable, using built-in pages: {e}");
-                    self.web.failed = true;
-                    return false;
-                }
-            }
-        }
-        if self.web.shown_for.as_ref() != Some(&self.location) {
-            let url = self.web_url();
-            if let Some(pane) = &mut self.web.pane {
-                pane.navigate(&url);
-            }
-            self.web.shown_for = Some(self.location.clone());
+        let store = self.location.tab == Tab::Store;
+        let url = match &self.location.web {
+            Some(url) if !store => url.clone(),
+            _ => self.store_url(),
+        };
+        let missing = if store {
+            self.web.store.is_none()
+        } else {
+            self.web.community.is_none()
+        };
+        if missing {
+            self.make_pane(ui.ctx(), frame, store, &url);
         }
         // egui menus and dialogs are drawn under the native webview, so it
         // steps aside while one is open.
         let overlay = ui.ctx().any_popup_open()
             || self.settings_open
             || self.about_open
-            || self.library.properties_for.is_some()
-            || self.library.confirm_uninstall.is_some();
+            || self.library.dialog_open();
         let ppp = ui.ctx().pixels_per_point();
-        let pane = self.web.pane.as_mut().expect("pane created above");
+        let (pane, other) = if store {
+            (&mut self.web.store, &mut self.web.community)
+        } else {
+            (&mut self.web.community, &mut self.web.store)
+        };
+        let Some(pane) = pane else {
+            return false;
+        };
+        pane.navigate(&url);
+        if let Some(other) = other {
+            other.hide();
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::p().store_bg))
             .show(ui, |ui| {
                 // Skins with a backdrop frame the page with a margin.
-                let rect = ui.max_rect().shrink(f32::from(theme::p().side_inset));
+                let rect = ui.max_rect().shrink(theme::page_inset());
                 if overlay {
                     pane.hide();
                 } else {
                     pane.show_at(rect, ppp);
                 }
             });
-        if cfg!(target_os = "linux") {
-            // WebKitGTK only paints and handles input while GTK runs.
-            ui.ctx().request_repaint_after(Duration::from_millis(16));
-        }
         true
     }
 
     /// Handles links and requests raised by the embedded pages.
     fn web_events(&mut self, ctx: &egui::Context) {
-        let events = self.web.pane.as_ref().map(|p| p.poll()).unwrap_or_default();
+        let events: Vec<_> = self.web.panes_mut().flat_map(|p| p.poll()).collect();
         for event in events {
             match event {
-                crate::webview::WebEvent::External(url) => {
+                webview::WebEvent::External(url) => {
                     if !url.is_empty() {
                         ctx.open_url(egui::OpenUrl::new_tab(url));
                     }
                 }
-                crate::webview::WebEvent::SteamLink(link) => self.steam_link(ctx, &link),
+                webview::WebEvent::SteamLink(link) => self.steam_link(ctx, &link),
             }
         }
     }
@@ -865,21 +1278,10 @@ impl StearmhApp {
                 .and_then(|x| x.parse::<u32>().ok())
         };
         match command.to_ascii_lowercase().as_str() {
-            "openurl" | "openurl_external" => {
-                if crate::webview::is_allowed(arg) {
-                    let tab = if arg.contains("steamcommunity.com") {
-                        Tab::Community
-                    } else {
-                        Tab::Store
-                    };
-                    self.go_tab(tab);
-                    self.web.shown_for = Some(self.location.clone());
-                    if let Some(pane) = &mut self.web.pane {
-                        pane.navigate(arg);
-                    }
-                } else if arg.starts_with("https://") {
-                    ctx.open_url(egui::OpenUrl::new_tab(arg));
-                }
+            "openurl" | "openurl_external" => self.open_url(ctx, arg),
+            // Our own navigation menu, drawn inside the page.
+            "stearmh" if arg.starts_with("menu/") => {
+                views::nav::follow(self, &arg["menu/".len()..]);
             }
             "install" => {
                 if let Some(app_id) = id() {
@@ -951,106 +1353,6 @@ impl StearmhApp {
     }
 }
 
-/// One main navigation tab, drawn in the skin's style.
-fn nav_tab(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
-    use crate::fonts::{Weight, font};
-    let pal = theme::p();
-    let (label, font_id, spacing, pad, height) = match pal.nav_style {
-        // Steam: 18px uppercase text, spaced, no background.
-        theme::NavStyle::Text => (
-            label.to_uppercase(),
-            font(18.0, Weight::Medium),
-            0.6,
-            0.0,
-            26.0,
-        ),
-        theme::NavStyle::Pills | theme::NavStyle::Glass => (
-            label.to_owned(),
-            font(15.0, Weight::Medium),
-            0.0,
-            14.0,
-            30.0,
-        ),
-    };
-    let mut job = egui::text::LayoutJob::default();
-    job.append(
-        &label,
-        0.0,
-        egui::TextFormat {
-            font_id,
-            color: pal.nav_text,
-            extra_letter_spacing: spacing,
-            ..Default::default()
-        },
-    );
-    let galley = ui.painter().layout_job(job);
-    let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(galley.size().x + pad * 2.0, height),
-        egui::Sense::click(),
-    );
-    let hovered = resp.hovered();
-    let painter = ui.painter();
-    let color = match pal.nav_style {
-        theme::NavStyle::Text => {
-            if active {
-                pal.accent
-            } else if hovered {
-                pal.text_bright
-            } else {
-                pal.nav_text
-            }
-        }
-        theme::NavStyle::Pills => {
-            // rmhstudios.com's sidebar: a soft filled pill marks the page.
-            if active || hovered {
-                let fill = if active {
-                    pal.sidebar_selected
-                } else {
-                    pal.sidebar_hover
-                };
-                painter.rect_filled(rect, 10, fill);
-            }
-            pal.nav_text
-        }
-        theme::NavStyle::Glass => {
-            if active {
-                let style = theme::ButtonStyle {
-                    idle: (Color32::WHITE, Color32::from_rgb(0xc6, 0xe2, 0xfa)),
-                    hover: (Color32::WHITE, Color32::from_rgb(0xc6, 0xe2, 0xfa)),
-                    border: Color32::from_rgb(0x6f, 0x9c, 0xd0),
-                    radius: 4,
-                    gloss: true,
-                    shadow: true,
-                    ..pal.secondary
-                };
-                theme::paint_button_body(painter, rect, &style, false, false);
-            } else if hovered {
-                painter.rect_filled(rect, 4, Color32::from_rgba_unmultiplied(255, 255, 255, 120));
-                painter.rect_stroke(
-                    rect,
-                    4,
-                    egui::Stroke::new(1.0, Color32::from_rgb(0xa8, 0xd1, 0xf0)),
-                    egui::StrokeKind::Inside,
-                );
-            }
-            if active {
-                pal.text_bright
-            } else {
-                pal.nav_text
-            }
-        }
-    };
-    let pos = egui::pos2(
-        rect.center().x - galley.size().x / 2.0,
-        rect.center().y - galley.size().y / 2.0,
-    );
-    painter.galley(pos, galley, color);
-    if hovered {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
-}
-
 pub fn fraction(p: &Progress) -> f32 {
     if p.total_bytes == 0 {
         0.0
@@ -1089,41 +1391,56 @@ impl eframe::App for StearmhApp {
         let ctx = ui.ctx().clone();
         self.handle_updates(&ctx);
 
-        crate::webview::pump();
+        webview::pump();
         self.web_events(&ctx);
+        ui.painter()
+            .rect_filled(ui.max_rect(), 0, theme::p().library_bg);
         theme::paint_backdrop(ui.painter(), ui.max_rect(), 0.0);
         if self.session.is_none() && self.offline.is_none() {
-            if let Some(pane) = &mut self.web.pane {
+            for pane in self.web.panes_mut() {
                 pane.hide();
             }
             views::login::show(self, ui);
             self.toasts(&ctx);
             return;
         }
+        self.prewarm(&ctx, frame);
+        views::game::prepare(self, &ctx);
 
         self.menu_bar(ui);
-        self.nav_bar(ui);
-        self.status_bar(ui);
+        views::nav::bar(self, ui);
+        views::status::bar(self, ui);
         if self.friends.open {
             views::friends::panel(self, ui);
         }
-        let web_tab = matches!(
-            self.location.tab,
-            Tab::Store | Tab::Community | Tab::Profile
-        );
+        let web_tab = match self.location.tab {
+            Tab::Store => true,
+            Tab::Community | Tab::Profile => self.location.web.is_some(),
+            _ => false,
+        };
         if web_tab && self.web.active() && self.web_page(ui, frame) {
             // The embedded Steam page fills the central panel.
         } else {
-            if let Some(pane) = &mut self.web.pane {
+            for pane in self.web.panes_mut() {
                 pane.hide();
             }
-            match self.location.tab {
+            let tab = self.location.tab;
+            theme::page_transition(ui, "tab", egui::Id::unique(tab), |ui| match tab {
                 Tab::Store => views::store::show(self, ui),
                 Tab::Library => views::library::show(self, ui),
                 Tab::Community => views::community::show(self, ui),
-                Tab::Profile => views::community::profile(self, ui),
+                Tab::Profile => views::profile::show(self, ui),
                 Tab::Downloads => views::downloads::show(self, ui),
-            }
+            });
+        }
+        if cfg!(target_os = "linux")
+            && self
+                .web
+                .panes_mut()
+                .any(|p| p.is_visible() || p.is_loading())
+        {
+            // WebKitGTK only loads, paints and handles input while GTK runs.
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
         views::friends::chat_windows(self, &ctx);
         views::settings::window(self, &ctx);

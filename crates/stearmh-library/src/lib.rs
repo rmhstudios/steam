@@ -4,7 +4,7 @@
 //! (`steamapps/common/<installdir>` plus `steamapps/appmanifest_<appid>.acf`),
 //! so libraries can be shared with an existing Steam installation in both directions.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
@@ -151,9 +151,33 @@ impl Dirs {
         })
     }
 
-    /// The default library STEArMh installs into.
-    pub fn default_library(&self) -> LibraryFolder {
+    /// The library early versions of STEArMh installed into. Still scanned
+    /// when it exists, so games installed there keep working.
+    pub fn legacy_library(&self) -> LibraryFolder {
         LibraryFolder::new(self.data.join("library"))
+    }
+
+    /// Where new games are installed unless the user picks another folder:
+    /// the official client's own library, so both clients share one set of
+    /// games.
+    pub fn default_library(&self) -> LibraryFolder {
+        self.pick_default(&steam_install_candidates())
+    }
+
+    fn pick_default(&self, candidates: &[PathBuf]) -> LibraryFolder {
+        // An existing Steam install wins, wherever it is. Otherwise use the
+        // place Steam would install to, if we may write there (a standard
+        // Windows user cannot create folders under Program Files).
+        candidates
+            .iter()
+            .find(|c| c.join("steamapps").is_dir())
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .find(|c| std::fs::create_dir_all(c.join("steamapps")).is_ok())
+            })
+            .map(LibraryFolder::new)
+            .unwrap_or_else(|| self.legacy_library())
     }
 }
 
@@ -162,6 +186,7 @@ pub fn steam_install_candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
     let home = directories::BaseDirs::new().map(|b| b.home_dir().to_owned());
     if cfg!(target_os = "windows") {
+        out.extend(registry_steam_path());
         for var in ["ProgramFiles(x86)", "ProgramFiles"] {
             if let Ok(pf) = std::env::var(var) {
                 out.push(PathBuf::from(pf).join("Steam"));
@@ -178,6 +203,27 @@ pub fn steam_install_candidates() -> Vec<PathBuf> {
         out.push(h.join("snap/steam/common/.local/share/Steam"));
     }
     out
+}
+
+/// The install path the Windows Steam client records in the registry, which
+/// covers installs outside Program Files.
+#[cfg(target_os = "windows")]
+fn registry_steam_path() -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = Command::new("reg")
+        .args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let path = text.split_once("REG_SZ")?.1.lines().next()?.trim();
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn registry_steam_path() -> Option<PathBuf> {
+    None
 }
 
 /// Reads `steamapps/libraryfolders.vdf` from a Steam install.
@@ -212,7 +258,12 @@ pub fn read_library_folders(steam_root: &Path) -> Result<Vec<LibraryFolder>, Err
 
 /// Every library folder STEArMh should look at: its own plus any Steam libraries found.
 pub fn discover_libraries(dirs: &Dirs, extra: &[PathBuf]) -> Vec<LibraryFolder> {
+    // The default comes first: it is where new games go.
     let mut libs = vec![dirs.default_library()];
+    let legacy = dirs.legacy_library();
+    if legacy.steamapps().is_dir() {
+        libs.push(legacy);
+    }
     libs.extend(extra.iter().cloned().map(LibraryFolder::new));
     for root in steam_install_candidates() {
         if root.join("steamapps").is_dir() {
@@ -370,13 +421,16 @@ pub fn launch_spec(
     working_dir: &str,
     user_args: &str,
 ) -> Result<LaunchSpec, Error> {
-    let rel = executable.replace('\\', "/");
-    if rel.starts_with('/') || rel.split('/').any(|p| p == "..") {
+    let slashed = executable.replace('\\', "/");
+    // Some entries start with a slash or "./"; both mean the install folder.
+    let rel = slashed.trim_start_matches(['/', ' ']).trim_end();
+    let drive = cfg!(windows) && rel.contains(':');
+    if rel.is_empty() || drive || rel.split('/').any(|p| p == "..") {
         return Err(Error::Invalid(
             "launch executable escapes the install directory".into(),
         ));
     }
-    let program = install_path.join(&rel);
+    let program = install_path.join(rel);
     let wd_rel = working_dir.replace('\\', "/");
     let working_dir =
         if wd_rel.is_empty() || wd_rel.split('/').any(|p| p == "..") || wd_rel.starts_with('/') {
@@ -401,25 +455,158 @@ pub fn launch_spec(
 /// documented way to run a game outside the Steam client, so it is written
 /// (when missing) before every launch.
 pub fn launch(spec: &LaunchSpec, app_id: u32) -> Result<Child, Error> {
-    if !spec.program.is_file() {
-        return Err(Error::Invalid(format!(
-            "executable not found: {}",
-            spec.program.display()
-        )));
-    }
+    let program = resolve_program(&spec.program)?;
     write_steam_appid(spec, app_id);
-    let mut cmd = Command::new(&spec.program);
+    let mut cmd = Command::new(&program);
     cmd.args(&spec.args)
-        .current_dir(&spec.working_dir)
         .env("SteamAppId", app_id.to_string())
         .env("SteamGameId", app_id.to_string())
         .env("SteamOverlayGameId", app_id.to_string());
-    Ok(cmd.spawn()?)
+    // A wrong working folder in the game's settings must not stop it.
+    if spec.working_dir.is_dir() {
+        cmd.current_dir(&spec.working_dir);
+    } else if let Some(dir) = spec.program.parent() {
+        cmd.current_dir(dir);
+    }
+    cmd.spawn().map_err(|e| opening(&program, e))
 }
+
+/// Finds the file to start for a launch entry.
+///
+/// A launch entry on macOS usually names an application bundle, which is a
+/// folder; the program is inside it. Entries may also differ from the files
+/// on disk in upper and lower case, which matters on Linux and on some Macs.
+pub fn resolve_program(path: &Path) -> Result<PathBuf, Error> {
+    let missing = || Error::Invalid(format!("Could not find the game at {}.", path.display()));
+    let found = match std::fs::metadata(path) {
+        Ok(_) => path.to_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let bundle = path.with_file_name(format!(
+                "{}.app",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ));
+            ignoring_case(path)
+                .or_else(|| ignoring_case(&bundle))
+                .ok_or_else(missing)?
+        }
+        Err(e) => return Err(opening(path, e)),
+    };
+    let file = if found.is_dir() {
+        bundle_program(&found)?
+    } else {
+        found
+    };
+    make_runnable(&file);
+    Ok(file)
+}
+
+/// Says why a program could not be opened. A refusal is not a missing file.
+fn opening(path: &Path, e: std::io::Error) -> Error {
+    if e.kind() != std::io::ErrorKind::PermissionDenied {
+        return Error::Invalid(format!("Could not start {}: {e}", path.display()));
+    }
+    let hint = if cfg!(target_os = "macos") {
+        " In System Settings, open Privacy & Security, then Files & Folders (or Full Disk \
+         Access), and allow STEArMh. Then try again."
+    } else {
+        ""
+    };
+    Error::Invalid(format!(
+        "The system did not let STEArMh open {}.{hint}",
+        path.display()
+    ))
+}
+
+/// The path as it is spelled on disk.
+fn ignoring_case(path: &Path) -> Option<PathBuf> {
+    if path.exists() {
+        return Some(path.to_owned());
+    }
+    let dir = ignoring_case(path.parent()?)?;
+    let name = path.file_name()?.to_string_lossy().to_lowercase();
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().to_lowercase() == name)
+        .map(|e| e.path())
+}
+
+/// The program inside an application bundle.
+fn bundle_program(bundle: &Path) -> Result<PathBuf, Error> {
+    let dir = bundle.join("Contents/MacOS");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                Error::Invalid(format!("There is no program in {}.", bundle.display()))
+            }
+            _ => opening(&dir, e),
+        })?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    files.sort();
+    let info = std::fs::read(bundle.join("Contents/Info.plist")).unwrap_or_default();
+    let named = |name: &str| files.iter().find(|f| f.file_name() == Some(name.as_ref()));
+    let declared = plist_string(&info, "CFBundleExecutable");
+    let stem = bundle.file_stem().unwrap_or_default().to_string_lossy();
+    declared
+        .as_deref()
+        .and_then(named)
+        // A binary Info.plist still holds the name as plain text.
+        .or_else(|| {
+            let mut hits = files.iter().filter(|f| {
+                let name = f.file_name().unwrap_or_default().to_string_lossy();
+                let name = name.as_bytes();
+                info.starts_with(b"bplist") && info.windows(name.len()).any(|w| w == name)
+            });
+            hits.next().filter(|_| hits.next().is_none())
+        })
+        .or_else(|| named(&stem))
+        .or_else(|| files.iter().find(|f| f.extension().is_none()))
+        .or(files.first())
+        .cloned()
+        .ok_or_else(|| Error::Invalid(format!("There is no program in {}.", bundle.display())))
+}
+
+/// A string from an XML property list.
+fn plist_string(plist: &[u8], key: &str) -> Option<String> {
+    let text = std::str::from_utf8(plist).ok()?;
+    let rest = text.split_once(&format!("<key>{key}</key>"))?.1;
+    let value = rest.split_once("<string>")?.1.split_once("</string>")?.0;
+    let value = value
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&");
+    Some(value.trim().to_owned())
+}
+
+/// Marks a game's program as one that may run, if that got lost in a copy.
+#[cfg(unix)]
+fn make_runnable(file: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = std::fs::metadata(file) else {
+        return;
+    };
+    let mode = meta.permissions().mode();
+    if mode & 0o111 == 0 {
+        let run = std::fs::Permissions::from_mode(mode | ((mode & 0o444) >> 2));
+        if let Err(e) = std::fs::set_permissions(file, run) {
+            tracing::warn!("could not make {} runnable: {e}", file.display());
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn make_runnable(_file: &Path) {}
 
 /// Writes `steam_appid.txt` into the game's working directory and next to its
 /// executable, where the Steamworks library looks for it. Existing files are
-/// left alone; failures are logged, since the game may still start.
+/// left alone; failures are logged, since the game may still start. Nothing is
+/// written inside a macOS application: that breaks its signature, and the
+/// system asks the user about it. `SteamAppId` is in the environment anyway.
 fn write_steam_appid(spec: &LaunchSpec, app_id: u32) {
     let mut dirs = vec![spec.working_dir.clone()];
     if let Some(parent) = spec.program.parent()
@@ -427,7 +614,11 @@ fn write_steam_appid(spec: &LaunchSpec, app_id: u32) {
     {
         dirs.push(parent.to_owned());
     }
-    for dir in dirs {
+    let in_bundle = |d: &Path| {
+        d.ancestors()
+            .any(|a| a.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")))
+    };
+    for dir in dirs.into_iter().filter(|d| !in_bundle(d)) {
         let path = dir.join("steam_appid.txt");
         if path.exists() {
             continue;
@@ -449,11 +640,29 @@ pub struct Settings {
     pub last_account: Option<String>,
     pub start_minimized: bool,
     pub ui_scale: f32,
-    /// The interface skin: "steam", "rmh" or "aero".
+    /// The interface skin: "steam", "rmh", "aero" or "apple".
     pub skin: String,
+    /// Short transitions for menus and page changes.
+    pub animations: bool,
     pub show_offline_friends: bool,
     pub download_parallelism: usize,
     pub launch_options: BTreeMap<u32, String>,
+    /// Games pinned to the Favorites group.
+    pub favorites: BTreeSet<u32>,
+    /// Games hidden from the library.
+    pub hidden: BTreeSet<u32>,
+    /// The user's own lists of games.
+    pub collections: Vec<Collection>,
+    /// Library groups the user has folded shut.
+    pub collapsed_groups: BTreeSet<String>,
+}
+
+/// A named list of games.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Collection {
+    pub name: String,
+    pub apps: BTreeSet<u32>,
 }
 
 impl Default for Settings {
@@ -467,14 +676,34 @@ impl Default for Settings {
             start_minimized: false,
             ui_scale: 1.0,
             skin: "steam".into(),
+            animations: true,
             show_offline_friends: true,
             download_parallelism: 16,
             launch_options: BTreeMap::new(),
+            favorites: BTreeSet::new(),
+            hidden: BTreeSet::new(),
+            collections: Vec::new(),
+            collapsed_groups: BTreeSet::new(),
         }
     }
 }
 
 impl Settings {
+    /// Adds a collection, or returns the existing one with that name.
+    pub fn collection_mut(&mut self, name: &str) -> &mut Collection {
+        let i = match self.collections.iter().position(|c| c.name == name) {
+            Some(i) => i,
+            None => {
+                self.collections.push(Collection {
+                    name: name.to_owned(),
+                    ..Default::default()
+                });
+                self.collections.len() - 1
+            }
+        };
+        &mut self.collections[i]
+    }
+
     fn path(dirs: &Dirs) -> PathBuf {
         dirs.config.join("settings.json")
     }
@@ -501,6 +730,40 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_library_prefers_an_existing_steam_install() {
+        let root = std::env::temp_dir().join(format!("stearmh-deflib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = Dirs {
+            config: root.join("c"),
+            data: root.join("d"),
+            cache: root.join("k"),
+        };
+        let (a, b) = (root.join("a/Steam"), root.join("b/Steam"));
+        std::fs::create_dir_all(b.join("steamapps")).unwrap();
+        let candidates = [a.clone(), b.clone()];
+        assert_eq!(dirs.pick_default(&candidates).path, b);
+        assert!(!a.exists(), "looking must not create other folders");
+        // Without an install, Steam's usual location is created.
+        std::fs::remove_dir_all(&b).unwrap();
+        assert_eq!(dirs.pick_default(&candidates).path, a);
+        assert!(a.join("steamapps").is_dir());
+        assert_eq!(dirs.pick_default(&[]), dirs.legacy_library());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn collections_survive_old_and_new_settings_files() {
+        let old: Settings = serde_json::from_str(r#"{"skin":"rmh"}"#).unwrap();
+        assert!(old.collections.is_empty() && old.animations);
+        let mut s = old;
+        s.collection_mut("Co-op").apps.insert(620);
+        s.collection_mut("Co-op").apps.insert(440);
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.collections.len(), 1);
+        assert_eq!(back.collections[0].apps.len(), 2);
+    }
 
     #[test]
     fn writes_steam_appid_without_overwriting() {
@@ -592,5 +855,80 @@ mod tests {
         assert_eq!(spec.working_dir, Path::new("/games/x/bin"));
         assert_eq!(spec.args, vec!["-a", "-b"]);
         assert!(launch_spec(Path::new("/games/x"), "../../bin/sh", "", "", "").is_err());
+        let spec = launch_spec(Path::new("/games/x"), "/Game.app", "", "", "").unwrap();
+        assert_eq!(spec.program, Path::new("/games/x/Game.app"));
+    }
+
+    fn bundle(root: &Path, name: &str, info: &[u8], files: &[&str]) -> PathBuf {
+        let app = root.join(name);
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        std::fs::write(app.join("Contents/Info.plist"), info).unwrap();
+        for f in files {
+            std::fs::write(app.join("Contents/MacOS").join(f), "#!/bin/sh\nexit 0\n").unwrap();
+        }
+        app
+    }
+
+    #[test]
+    fn the_program_inside_a_mac_application_is_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let xml = b"<plist><dict><key>CFBundleName</key><string>X</string>\
+            <key>CFBundleExecutable</key>\n<string>Tom &amp; Co</string></dict></plist>";
+        let a = bundle(tmp.path(), "A.app", xml, &["Helper", "Tom & Co"]);
+        assert!(resolve_program(&a).unwrap().ends_with("MacOS/Tom & Co"));
+        let binary = b"bplist00\xd1\x01\x02_CFBundleExecutableTRun2";
+        let b = bundle(tmp.path(), "B.app", binary, &["Helper", "Run2"]);
+        assert!(resolve_program(&b).unwrap().ends_with("MacOS/Run2"));
+        let c = bundle(tmp.path(), "C.app", b"", &["C", "crash"]);
+        assert!(resolve_program(&c).unwrap().ends_with("MacOS/C"));
+        // The entry may leave the ending out.
+        assert!(
+            resolve_program(&tmp.path().join("C"))
+                .unwrap()
+                .ends_with("MacOS/C")
+        );
+        std::fs::create_dir_all(tmp.path().join("Empty.app")).unwrap();
+        assert!(resolve_program(&tmp.path().join("Empty.app")).is_err());
+    }
+
+    #[test]
+    fn spelling_may_differ_in_case() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("Bin")).unwrap();
+        std::fs::write(tmp.path().join("Bin/Game.sh"), "").unwrap();
+        assert!(
+            resolve_program(&tmp.path().join("bin/game.SH"))
+                .unwrap()
+                .is_file()
+        );
+        let e = resolve_program(&tmp.path().join("bin/other")).unwrap_err();
+        assert!(e.to_string().contains("Could not find"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_mac_application_starts_and_is_left_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        // Written without the permission to run, as after some copies.
+        let app = bundle(tmp.path(), "Game.app", b"", &["Game"]);
+        let spec = launch_spec(tmp.path(), "Game.app", "", "missing", "").unwrap();
+        assert!(launch(&spec, 620).unwrap().wait().unwrap().success());
+        let program = app.join("Contents/MacOS/Game");
+        let mode = std::fs::metadata(&program).unwrap().permissions().mode();
+        assert_ne!(mode & 0o100, 0);
+
+        let inner = launch_spec(tmp.path(), "Game.app/Contents/MacOS/Game", "", "", "").unwrap();
+        assert!(launch(&inner, 620).unwrap().wait().unwrap().success());
+        assert!(!app.join("Contents/MacOS/steam_appid.txt").exists());
+    }
+
+    #[test]
+    fn a_refusal_is_not_called_missing() {
+        let e = opening(
+            Path::new("/g/Game"),
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        );
+        assert!(e.to_string().contains("did not let STEArMh open /g/Game"));
     }
 }

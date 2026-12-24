@@ -35,7 +35,7 @@ pub fn show(app: &mut StearmhApp, ui: &mut egui::Ui) {
             let avail = ui.available_size();
             ui.add_space((avail.y * 0.12).max(20.0));
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new("STEArMh").size(40.0).bold().color(theme::p().text_bright));
+                ui.label(RichText::new(theme::caps("STEArMh")).size(40.0).bold().color(theme::p().text_bright));
                 ui.label(RichText::new("A fast, native client for the Steam® network").color(theme::p().text_dim));
                 ui.add_space(24.0);
             });
@@ -64,7 +64,7 @@ pub fn show(app: &mut StearmhApp, ui: &mut egui::Ui) {
             ui.add_space(16.0);
             ui.vertical_centered(|ui| {
                 ui.label(
-                    RichText::new("STEArMh is an independent open-source project and is not affiliated with or endorsed by Valve Corporation.")
+                    RichText::new(theme::caps("STEArMh is an independent open-source project and is not affiliated with or endorsed by Valve Corporation."))
                         .size(11.0)
                         .color(theme::p().text_dim),
                 );
@@ -88,7 +88,7 @@ fn credentials(app: &mut StearmhApp, ui: &mut egui::Ui, stage: &LoginStage) {
     ui.columns(2, |cols| {
         let ui = &mut cols[0];
         ui.label(
-            RichText::new("SIGN IN WITH ACCOUNT NAME")
+            RichText::new(theme::caps("SIGN IN WITH ACCOUNT NAME"))
                 .size(12.0)
                 .bold()
                 .color(theme::p().login_label_blue),
@@ -100,7 +100,7 @@ fn credentials(app: &mut StearmhApp, ui: &mut egui::Ui, stage: &LoginStage) {
         );
         ui.add_space(8.0);
         ui.label(
-            RichText::new("PASSWORD")
+            RichText::new(theme::caps("PASSWORD"))
                 .size(12.0)
                 .bold()
                 .color(theme::p().login_label_grey),
@@ -143,7 +143,7 @@ fn credentials(app: &mut StearmhApp, ui: &mut egui::Ui, stage: &LoginStage) {
         let ui = &mut cols[1];
         ui.vertical_centered(|ui| {
             ui.label(
-                RichText::new("OR SIGN IN WITH QR")
+                RichText::new(theme::caps("OR SIGN IN WITH QR"))
                     .size(12.0)
                     .bold()
                     .color(theme::p().login_label_blue),

@@ -28,7 +28,8 @@ pub fn show(app: &mut StearmhApp, ui: &mut egui::Ui) {
                         store_nav(app, ui);
                         ui.add_space(8.0);
                         match app.location.store.clone() {
-                            StorePage::Home => home(app, ui),
+                            // Other store pages only exist on the website.
+                            StorePage::Home | StorePage::Url(_) => home(app, ui),
                             StorePage::Search(term) => search(app, ui, &term),
                             StorePage::App(id) => app_page(app, ui, id),
                         }
