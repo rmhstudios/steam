@@ -1424,7 +1424,7 @@ async fn launch(s: &S, app_id: u32) -> Result<(), String> {
         app_id,
         running: true,
     });
-    let steam = prepare_steam(app.path(), program).await;
+    let steam = prepare_steam(s, app.path(), program).await;
     let mut child = match stearmh_library::launch(&spec, app_id) {
         Ok(child) => child,
         Err(e) => {
@@ -1489,12 +1489,12 @@ impl SteamService {
                  signed in to the account that owns this game."
             }
             Self::NotSignedIn => {
-                "The game closed because the Steam client is not signed in. Sign in to it \
-                 once with \u{201c}Remember me\u{201d} ticked, then press Play again."
+                "This game needs you to be signed in to the Steam client. Press Play again \
+                 and sign in with \u{201c}Remember me\u{201d} ticked."
             }
             Self::Missing => {
                 "This game needs the official Steam client, which STEArMh runs in the \
-                 background. Install it, sign in once, then press Play again."
+                 background. Install it, then press Play again."
             }
         }
     }
@@ -1523,9 +1523,10 @@ async fn warm_up_steam(s: &S) {
 /// Gets the official client running in the background if the game needs it.
 ///
 /// Problems are not fatal: many games treat Steam as optional.
-async fn prepare_steam(install_path: PathBuf, program: PathBuf) -> SteamService {
+async fn prepare_steam(s: &S, install_path: PathBuf, program: PathBuf) -> SteamService {
     use stearmh_library::steam_client::{Readiness, SteamClient, needs_steam_client};
 
+    let s = s.clone();
     tokio::task::spawn_blocking(move || {
         if !needs_steam_client(&install_path, &program) {
             return SteamService::NotNeeded;
@@ -1533,6 +1534,18 @@ async fn prepare_steam(install_path: PathBuf, program: PathBuf) -> SteamService 
         let Some(client) = SteamClient::find() else {
             return SteamService::Missing;
         };
+        if client.needs_sign_in() {
+            s.emit(Update::Toast(
+                "Sign in to Steam in the window that opens, with \u{201c}Remember me\u{201d} \
+                 ticked. Your games need it once; after that it stays hidden."
+                    .into(),
+            ));
+            match client.sign_in() {
+                Ok(true) => {}
+                Ok(false) => return SteamService::NotSignedIn,
+                Err(e) => tracing::warn!("could not open Steam: {e}"),
+            }
+        }
         match client.ensure_ready() {
             Ok(Readiness::Ready) => SteamService::Ready,
             Ok(Readiness::NotSignedIn) => SteamService::NotSignedIn,

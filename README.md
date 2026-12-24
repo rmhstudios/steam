@@ -37,10 +37,10 @@ games that STEArMh downloads, and STEArMh recognises the official client's.
   client running on the same machine. If you have such a game installed,
   STEArMh starts the official client out of sight when it opens (no windows,
   only Steam's tray icon) and closes it again when you quit, unless a game is
-  still running. On macOS the client stays open. Install it and sign in once
-  with "Remember me", using the account that owns the games; until then
-  STEArMh does not start it, so its sign-in window never pops up. On Linux, use
-  the native package: Flatpak and Snap copies cannot serve games outside their
+  still running. The client has a sign-in of its own, so the first time you
+  play, its window opens once. Tick "Remember me" and use the account that
+  owns the games; the window then closes and stays hidden. On Linux, use the
+  native package: Flatpak and Snap copies cannot serve games outside their
   sandbox.
 - **Downloads.** Parallel chunk downloads from SteamPipe. Every chunk is
   AES-decrypted, LZMA/Zstd-decompressed and SHA-1-verified. Downloads resume
